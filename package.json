@@ -1,0 +1,1 @@
+{"dependencies":{"mineflayer":"4.39.0","mineflayer-pathfinder":"2.4.5"},"description":"Minehut keeper bots (Nabil, Rasel, Imran, Sabbir, Rahim, Karim) + local ViaProxy, packaged for Render free tier with an UptimeRobot health endpoint.","engines":{"node":">=18"},"license":"ISC","main":"bots.js","name":"minehut-bots-render","scripts":{"start":"bash start.sh"},"version":"1.0.0"}

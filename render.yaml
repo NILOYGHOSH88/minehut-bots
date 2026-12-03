@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: minehut-bots
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: bash start.sh
+    healthCheckPath: /
+    envVars:
+      - key: BOT_PASSWORD
+        sync: false # set the bot-only AuthMe password in the Render dashboard; never commit it
+      - key: NODE_ENV
+        value: production

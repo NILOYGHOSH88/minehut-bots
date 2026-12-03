@@ -1,0 +1,43 @@
+# ViaProxy configuration for the Render bundle.
+# start.sh copies this file next to ViaProxy.jar before launching it.
+# Bots connect to the proxy locally; the proxy translates 1.21.11 -> 26.3
+# and connects out to the Minehut server.
+
+# Local-only bind: only the bots in this same service connect here.
+bind-address: 127.0.0.1:25568
+
+# The real target server.
+target-address: bosscitybd.minehut.gg:25565
+
+# Translate up to the Minehut server's version.
+# If the proxy log complains about an unknown version, replace this line with:
+#   target-version: Auto Detect (1.7+ servers)
+target-version: 26.3
+
+connect-timeout: 8000
+proxy-online-mode: false
+auth-method: NONE
+minecraft-account-index: 0
+betacraft-auth: false
+backend-proxy-url: ''
+backend-haproxy: false
+frontend-haproxy: false
+chat-signing: true
+compression-threshold: 256
+allow-beta-pinging: false
+ignore-protocol-translation-errors: false
+suppress-client-protocol-errors: false
+allow-legacy-client-passthrough: false
+bungeecord-player-info-passthrough: false
+rewrite-handshake-packet: true
+rewrite-transfer-packets: true
+custom-motd: ''
+custom-favicon-path: ''
+resource-pack-url: ''
+wildcard-domain-handling: NONE
+simple-voice-chat-support: false
+fix-fabric-particle-api: true
+fake-accept-resource-packs: false
+skip-config-state-packet-queue: false
+log-ips: true
+log-client-status-requests: false
