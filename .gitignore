@@ -1,0 +1,5 @@
+node_modules/
+vendor/
+*.log
+bot-auth.json
+.env
