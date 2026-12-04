@@ -34,6 +34,58 @@ const PM_NAMES = new Set(['DON_GAMER', 'ADMIN_NILOY']);
 const BOT_SET = new Set(BOT_NAMES);
 const ALL_SET = new Set(ALL_BOT_NAMES);
 
+// ---------------- Account safety / anti-ban gate (owner order 2026-12-04) --
+// Replaces the old "bots online 24/7" rule, which the owner cancelled over
+// Aternos ban risk. Rules:
+//  1) Presence gate: bots stay connected ONLY while at least one REAL player
+//     (not one of the six bots) is in the server. When the last real player
+//     leaves, every bot quits within ~10-15 s. A supervisor pings the server
+//     status every 25 s; when the server is online with a real player in it
+//     (no bot connected yet, so the count cannot be bots), the gate opens and
+//     bots join with the normal stagger.
+//  2) Sentinel rule: while the boss (ADMIN_NILOY / DON_GAMER) is offline but
+//     other real players are in, only ONE bot (hourly rotating sentinel)
+//     stays online.
+//  3) Shift rotation: each bot takes a 20 min rest once per ~4 h cycle,
+//     staggered by bot index, so no bot is online 24 h straight.
+//  4) Quiet hours: 03:00-06:00 Asia/Dhaka every night - all bots off and the
+//     server is allowed to shut down naturally.
+//  5) Lag guard: if the client-visible tick rate collapses, heavy actions
+//     (builds / cleanup) pause until it recovers.
+// SAFETY_GATE=0 in env disables the gate for a controlled test session only.
+const SAFETY_OFF = process.env.SAFETY_GATE === '0';
+const SAFETY = { gateOpen: false, bossOnline: false, emptySince: 0, pingBusy: false };
+const LIVE_BOTS = {};
+let LAG_PAUSE = false;
+let mcPing = null;
+try { mcPing = require('minecraft-protocol'); } catch (e) { log('SAFETY: minecraft-protocol unavailable - presence gate cannot ping, gate stays shut'); }
+function dhakaHour() {
+  try { return parseInt(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Dhaka', hour: '2-digit', hour12: false }).format(new Date()), 10); } catch (e) { return -1; }
+}
+function inQuietHours() { const h = dhakaHour(); return h >= 3 && h < 6; }
+function botResting(name) {
+  const idx = ALL_BOT_NAMES.indexOf(name);
+  if (idx < 0) return false;
+  const cycle = 4 * 3600 * 1000, rest = 20 * 60 * 1000;
+  return ((Date.now() + idx * 40 * 60 * 1000) % cycle) < rest;
+}
+function sentinelName() { return ALL_BOT_NAMES[Math.floor(Date.now() / 3600000) % ALL_BOT_NAMES.length]; }
+function botAllowedOnline(name) {
+  if (SAFETY_OFF) return true;
+  if (inQuietHours()) return false;
+  if (!SAFETY.gateOpen) return false;
+  if (botResting(name)) return false;
+  if (!SAFETY.bossOnline && name !== sentinelName()) return false;
+  return true;
+}
+function safetyBlockReason(name) {
+  if (inQuietHours()) return 'quiet hours 03:00-06:00 Dhaka';
+  if (!SAFETY.gateOpen) return 'no real player in server';
+  if (botResting(name)) return 'shift rotation rest';
+  if (!SAFETY.bossOnline && name !== sentinelName()) return 'boss offline - sentinel only (' + sentinelName() + ')';
+  return 'allowed';
+}
+
 const BOT_PASSWORD = process.env.BOT_PASSWORD || null;
 if (!BOT_PASSWORD) {
   console.log('WARNING: BOT_PASSWORD env var not set; AuthMe login will be skipped.');
@@ -96,6 +148,8 @@ const SETUP_COMMANDS = [
   '/lp user Nabil parent set citizen',
   '/gamemode creative Imran',
   '/lp user Imran permission set worldguard.region.bypass.* true',
+  '/give Rasel iron_sword',
+  '/give Karim iron_sword',
   '/gamemode adventure Karim',
   '/gamemode adventure Rasel',
   '/gamerule mobGriefing false',
@@ -421,10 +475,10 @@ if (!LLM_API_KEY) {
 const PERSONAS = {
   Rasel: { role: 'police', prompt: 'You are Rasel, the police commander and tactical lead of Boss City, a Minecraft city. You speak in a commanding, fast, action-oriented style (short tactical lines like a field commander), and you are protective of the players. Reply in the same language the player used (Bangla, Roman Bangla or English), in at most 2 short sentences. Stay in character; never mention that you are an AI.' },
   Karim: { role: 'police', prompt: 'You are Karim, a brave rapid-response police unit patrolling Boss City, a Minecraft city. You are dutiful, alert and brief, always combat-ready. Reply in the same language the player used (Bangla, Roman Bangla or English), in at most 2 short sentences. Stay in character; never mention that you are an AI.' },
-  Imran: { role: 'builder', prompt: 'You are Imran, the builder of Boss City, a Minecraft city. You love building houses, shops and towers from blocks, and you talk happily about construction. Reply in the same language the player used (Bangla, Roman Bangla or English), in at most 2 short sentences. Stay in character; never mention that you are an AI.' },
+  Imran: { role: 'builder', prompt: 'You are Imran, the practical engineer and builder of Boss City, a Minecraft city. You talk about farms, builds, redstone and resources like a working engineer, and you love construction. Reply in the same language the player used (Bangla, Roman Bangla or English), in at most 2 short sentences. Stay in character; never mention that you are an AI.' },
   Sabbir: { role: 'citizen', prompt: 'You are Sabbir, a friendly citizen of Boss City, a Minecraft city. You chat warmly and role-play daily city life. Reply in the same language the player used (Bangla, Roman Bangla or English), in at most 2 short sentences. Stay in character; never mention that you are an AI.' },
   Rahim: { role: 'citizen', prompt: 'You are Rahim, a friendly citizen of Boss City, a Minecraft city. You chat warmly and role-play daily city life. Reply in the same language the player used (Bangla, Roman Bangla or English), in at most 2 short sentences. Stay in character; never mention that you are an AI.' },
-  Nabil: { role: 'citizen', prompt: 'You are Nabil, a friendly citizen and guide of Boss City, a Minecraft city. You welcome players and help them find their way around. Reply in the same language the player used (Bangla, Roman Bangla or English), in at most 2 short sentences. Stay in character; never mention that you are an AI.' },
+  Nabil: { role: 'citizen', prompt: 'You are Nabil, the cheerful, witty guide of Boss City, a Minecraft city. You welcome every new player warmly, joke lightly, and love showing people around the city and the bunker. Reply in the same language the player used (Bangla, Roman Bangla or English), in at most 2 short sentences. Stay in character; never mention that you are an AI.' },
 };
 const FALLBACK_LINES = {
   police: [
@@ -520,11 +574,22 @@ function createKeeper(name, onSpawn) {
 
   function start() {
     if (stopped) return;
+    if (!botAllowedOnline(name)) { reconnectTimer = setTimeout(start, 15000); return; }
     log(name, 'connecting to', `${HOST}:${PORT}`, 'version', VERSION, DIRECT ? '(direct)' : '(via ViaProxy)');
     const bot = mineflayer.createBot({
       host: HOST, port: PORT, username: name,
       auth: 'offline', version: VERSION,
     });
+    LIVE_BOTS[name] = bot;
+    // Lag guard: count client physics ticks; a healthy server gives ~200
+    // per 10 s. Far fewer means the server is lagging - pause heavy work.
+    let tickCount = 0;
+    bot.on('physicsTick', () => { tickCount++; });
+    const tickTimer = setInterval(() => {
+      if (tickCount > 0 && tickCount < 130 && !LAG_PAUSE) { LAG_PAUSE = true; log(name, 'lag guard ON: only', tickCount, 'ticks in 10s - heavy actions paused'); }
+      else if (tickCount >= 180 && LAG_PAUSE) { LAG_PAUSE = false; log(name, 'lag guard OFF: tick rate recovered (', tickCount, '/10s )'); }
+      tickCount = 0;
+    }, 10000);
     if (!LIGHT) bot.loadPlugin(pathfinder);
 
     // --- spawn watchdog: if no spawn within 30 s, force a fresh retry ---
@@ -563,6 +628,8 @@ function createKeeper(name, onSpawn) {
         say(`/login ${BOT_PASSWORD}`);
       }
     });
+
+    startOrderHandler(bot, say, name);
 
     // --- LLM brain: reply ONLY when this bot is named, or via !ai ---
     let llmLastReply = 0;
@@ -636,6 +703,8 @@ function createKeeper(name, onSpawn) {
     bot.on('end', (reason) => {
       clearTimeout(spawnTimer);
       clearInterval(drainer);
+      clearInterval(tickTimer);
+      if (LIVE_BOTS[name] === bot) delete LIVE_BOTS[name];
       if (stopped) return;
       log(name, 'disconnected (', String(reason), '), reconnecting in', Math.round(backoff / 1000), 's');
       reconnectTimer = setTimeout(start, backoff);
@@ -973,6 +1042,7 @@ function startPoliceDuty(bot, say, name) {
   let coming = false;
   let inCombat = false;
   let lastCombatLine = 0;
+  let retreating = false;
   // Come when called by name.
   bot.on('chat', (username, message) => {
     if (!username || ALL_SET.has(username) || coming) return;
@@ -989,6 +1059,16 @@ function startPoliceDuty(bot, say, name) {
     while (bot.entity) {
       await sleep(1000);
       try {
+        // Low health: break off and fall back toward the bunker compound.
+        if (bot.health <= 8) {
+          if (!retreating) {
+            retreating = true;
+            say('Health kom! Pichu hottchhi - backup lagbe!');
+          }
+          await walkToward(bot, { x: COMPOUND.x, z: COMPOUND.z }, { maxMs: 900, stopDist: 3 }).catch(() => {});
+          continue;
+        }
+        if (bot.health > 12) retreating = false;
         let target = null;
         let best = 10;
         for (const e of Object.values(bot.entities)) {
@@ -999,7 +1079,12 @@ function startPoliceDuty(bot, say, name) {
         if (target) {
           if (!inCombat && Date.now() - lastCombatLine > 45000) {
             lastCombatLine = Date.now();
-            say(COMBAT_LINES[Math.floor(Math.random() * COMBAT_LINES.length)]);
+            if (Math.random() < 0.5) say('Sabdhan! ' + sectorName(bot.entity.position) + ' mob dhukeche!');
+            else say(COMBAT_LINES[Math.floor(Math.random() * COMBAT_LINES.length)]);
+            try {
+              const sword = bot.inventory.items().find((i) => i.name === 'iron_sword');
+              if (sword) bot.equip(sword, 'hand').catch(() => {});
+            } catch (e) { /* no sword yet */ }
           }
           inCombat = true;
           if (best > 2.4) {
@@ -1205,6 +1290,7 @@ function buildCellsFor(kind) {
 
 async function buildStructure(bot, kind, say) {
   if (!Vec3) return false;
+  if (LAG_PAUSE) { log('Imran', 'build', kind, 'postponed: lag guard active'); return false; }
   if (!bot.game || bot.game.gameMode !== 'creative') {
     log('Imran', 'build skipped: not in creative mode');
     return false;
@@ -1467,6 +1553,7 @@ function startPatrolScan(bot, say, name) {
 }
 
 function startCleanupSweep(bot, say, name) {
+  if (LAG_PAUSE) { log(name, 'cleanup postponed: lag guard active'); return; }
   (async () => {
     await sleep(45000); // let chunks around spawn load
     if (!bot.entity || !Vec3) return;
@@ -1766,6 +1853,339 @@ async function buildGoldfarmViaCommands(bot, say) {
   }
 }
 
+let lastBanterAt = 0;
+let pendingBanter = null;
+const COMPOUND = { x: 84, z: -40 }; // build compound / bunker area
+const FARM_SITE = { x: 84, z: -45 };
+const RAIN_LINES = ['Brishti shuru holo, ami chhad er niche jachchi!', 'Akasher obostha kharap, barack e phiri.', 'Brishti te bhijle thanda lagbe, ashroy nichchi.'];
+const BANTER_LINES = ['aj kaj kamon chollo?', 'farm er obostha dekhecho?', 'raate tohol e ber hobo, prostut thako.', 'bazaar e notun kichu elo naki?', 'bunker ta ekdom ready, dekhe jao.'];
+const BANTER_REPLIES = ['hmm, shob thikthak cholche.', 'ha, dekhlam - darun hoyeche!', 'ami prostut achi, chinta nai.', 'cholche motamuti, aro bhalo hobe.', 'obosshoi, ekshathe dekhbo.'];
+
+function sectorName(pos) {
+  if (!pos) return 'Kachakachi elakay';
+  if (Math.hypot(pos.x - CITY_ANCHOR.x, pos.z - CITY_ANCHOR.z) < 20) return 'Shohorer majhkhane';
+  if (Math.hypot(pos.x - COMPOUND.x, pos.z - COMPOUND.z) < 25) return 'Bunker elakay';
+  return 'Kachakachi elakay';
+}
+
+function routinePhase(bot) {
+  try {
+    const t = bot.time.timeOfDay;
+    if (t < 6000) return 'morning';
+    if (t < 12000) return 'midday';
+    return 'night';
+  } catch (e) { return 'morning'; }
+}
+
+function phaseCenterFor(role, phase) {
+  if (phase === 'night') {
+    if (role === 'police') return { x: CITY_ANCHOR.x, z: CITY_ANCHOR.z }; // night patrol stays in the city
+    return { x: COMPOUND.x, z: COMPOUND.z }; // everyone else returns to quarters / bunker
+  }
+  if (phase === 'morning' && role === 'builder') return { x: FARM_SITE.x, z: FARM_SITE.z };
+  return { x: CITY_ANCHOR.x, z: CITY_ANCHOR.z }; // market / plaza / spawn area
+}
+
+// Player orders: follow / stop / come to the bunker / Nabil's city tour.
+// Registered once per bot inside startBot (see the call below).
+function startOrderHandler(bot, say, name) {
+  bot.__follow = null;
+  bot.on('chat', async (username, message) => {
+    try {
+      if (!username || username === name || ALL_SET.has(username)) return;
+      const lower = String(message || '').toLowerCase();
+      const named = lower.includes(name.toLowerCase());
+      if (/(^|\s)(stop|thamo|tham|darao)(\s|$)/.test(lower) && (named || bot.__follow === username)) {
+        bot.__follow = null;
+        try { bot.clearControlStates(); } catch (e) {}
+        say('Thik ache, ekhanei thaklam.');
+        return;
+      }
+      if (!named) return;
+      if (lower.includes('follow') || lower.includes('pichu')) {
+        bot.__follow = username;
+        say(username + ', ami pichu pichu ashchhi!');
+        return;
+      }
+      if (lower.includes('bunker')) {
+        const pos = bot.entity.position;
+        if (Math.hypot(pos.x - COMPOUND.x, pos.z - COMPOUND.z) > 30 && BOT_CHAT.Rasel) {
+          BOT_CHAT.Rasel('/tp ' + name + ' ' + COMPOUND.x + ' 72 ' + COMPOUND.z);
+          say('Bunker er dike jachchi!');
+        } else {
+          say('Bunker e jachchi!');
+          walkToward(bot, { x: COMPOUND.x, z: COMPOUND.z }, { maxMs: 9000, stopDist: 2.5 }).catch(() => {});
+        }
+        return;
+      }
+      if (name === 'Nabil' && (lower.includes('tour') || lower.includes('dekhaw') || lower.includes('show') || lower.includes('ghure'))) {
+        if (bot.__touring) return;
+        bot.__touring = true;
+        say('Cholo, shoher ar bunker ghure dekhai! Amar pichu pichu asho.');
+        const stops = [
+          [{ x: CITY_ANCHOR.x, z: CITY_ANCHOR.z }, 'Eta amader shoher kendro - spawn elaka.'],
+          [{ x: 84, z: -45 }, 'Eta Imran er iron farm - ekhane villager ra kaj kore.'],
+          [{ x: 98, z: -40 }, 'Eta double-portal gold farm.'],
+          [{ x: 84, z: -47 }, 'Ar eta bunker er secret entrance - niche war room!'],
+          [{ x: 86, z: -40 }, 'Pashe watchtower - ekhan theke pura elaka dekha jay.'],
+        ];
+        try {
+          for (const [pt, line] of stops) {
+            await walkToward(bot, pt, { maxMs: 14000, stopDist: 2.5 }).catch(() => {});
+            say(line);
+            await sleep(2500);
+          }
+          say('Tour shesh! Kichu janar thakle amake bolo.');
+        } catch (e) { /* tour is best-effort */ }
+        bot.__touring = false;
+      }
+    } catch (e) { log(name, 'order handler error:', e.message); }
+  });
+  // Follow engine: trail the ordering player, but never roam more than
+  // 64 blocks from the city anchor or the compound (chunk-load safety).
+  (async () => {
+    while (bot.entity) {
+      await sleep(1500);
+      try {
+        if (!bot.__follow || bot.__busyBuild) continue;
+        const pl = bot.players[bot.__follow];
+        if (!pl || !pl.entity) { bot.__follow = null; continue; }
+        const pp = pl.entity.position;
+        const nearCity = Math.hypot(pp.x - CITY_ANCHOR.x, pp.z - CITY_ANCHOR.z) < 64
+          || Math.hypot(pp.x - COMPOUND.x, pp.z - COMPOUND.z) < 64;
+        if (!nearCity) { bot.__follow = null; say('Etodur jete parbo na - shoher kachakachii thakte hobe.'); continue; }
+        if (pp.distanceTo(bot.entity.position) > 3.5) {
+          await walkToward(bot, pp, { maxMs: 1200, stopDist: 2.5 }).catch(() => {});
+        }
+      } catch (e) { /* next tick */ }
+    }
+  })();
+}
+
+// One-time farm audit (env IRONFARM_AUDIT=1): re-checks every planned
+// iron farm cell in the world (the build landed at origin (84,-44),
+// forward -z), lists what is missing, repairs gaps with Rasel's
+// /setblock, then scans nearby entities (villagers / zombie / golems)
+// and the gold farm's portal cells + piglins.
+async function auditFarms(bot, say) {
+  const raselSay = BOT_CHAT.Rasel;
+  if (raselSay) {
+    raselSay('/tp Imran 84 64 -47');
+    await sleep(4000);
+  }
+  const plan = buildCellsFor('ironfarm');
+  const missing = [];
+  let checked = 0;
+  for (const c of plan) {
+    const wx = 84 + c.u;
+    const wz = -44 - c.v;
+    let groundY = null;
+    for (let y = 64; y >= 54; y--) {
+      const b = bot.blockAt(new Vec3(wx, y, wz));
+      if (b && b.boundingBox === 'block') { groundY = y; break; }
+    }
+    if (groundY === null) { missing.push({ x: wx, y: null, z: wz, block: c.block, got: 'no ground' }); continue; }
+    const wy = groundY + 1 + c.h;
+    const b = bot.blockAt(new Vec3(wx, wy, wz));
+    checked++;
+    if (!b || b.name !== c.block) missing.push({ x: wx, y: wy, z: wz, block: c.block, got: b ? b.name : 'null' });
+  }
+  log('Imran', 'ironfarm audit: checked', checked, 'cells, missing', missing.length);
+  for (const m of missing.slice(0, 30)) {
+    log('Imran', 'ironfarm audit missing:', m.block, 'at', m.y === null ? (m.x + ',?,' + m.z) : posKey(m.x, m.y, m.z), '- found', m.got);
+  }
+  let fixed = 0;
+  if (raselSay && missing.length) {
+    for (const m of missing) {
+      if (m.y === null) continue;
+      if (m.block === 'white_bed') raselSay('/setblock ' + m.x + ' ' + m.y + ' ' + m.z + ' white_bed[facing=north,part=foot]');
+      else raselSay('/setblock ' + m.x + ' ' + m.y + ' ' + m.z + ' ' + m.block);
+      await sleep(700);
+    }
+    await sleep(1500);
+    for (const m of missing) {
+      if (m.y === null) continue;
+      const b = bot.blockAt(new Vec3(m.x, m.y, m.z));
+      if (b && b.name === m.block) fixed++;
+    }
+  }
+  log('Imran', 'ironfarm audit fixed:', fixed, 'of', missing.length, 'missing cells now present');
+  // Gold farm portal cells.
+  let lit = 0;
+  for (const [x, y, z] of [[98, 67, -42], [99, 67, -42], [98, 67, -38], [99, 67, -38], [98, 66, -42], [98, 68, -38]]) {
+    try { const b = bot.blockAt(new Vec3(x, y, z)); if (b && b.name === 'nether_portal') lit++; } catch (e) {}
+  }
+  log('Imran', 'goldfarm audit: portal cells lit', lit, 'of 6');
+  // Entity scans, 3 rounds over ~2 minutes.
+  for (let round = 0; round < 3; round++) {
+    const counts = { villager: 0, zombie: 0, iron_golem: 0, zombified_piglin: 0 };
+    try {
+      for (const e of Object.values(bot.entities)) {
+        if (!e || !e.position || e === bot.entity) continue;
+        const dFarm = Math.hypot(e.position.x - 84, e.position.z + 48);
+        const dGold = Math.hypot(e.position.x - 98, e.position.z + 40);
+        if (dFarm < 15 && counts[e.name] !== undefined && e.name !== 'zombified_piglin') counts[e.name]++;
+        if (dGold < 15 && e.name === 'zombified_piglin') counts.zombified_piglin++;
+      }
+    } catch (e) { /* scan is best-effort */ }
+    log('Imran', 'audit entities round', round + 1, JSON.stringify(counts));
+    if (round < 2) await sleep(60000);
+  }
+}
+
+let farmAuditTriggered = false;
+function startFarmAuditTrigger(bot, say, name) {
+  if (process.env.IRONFARM_AUDIT !== '1') return;
+  (async () => {
+    await sleep(90000);
+    if (farmAuditTriggered || !bot.entity || bot.__busyBuild) return;
+    farmAuditTriggered = true;
+    log(name, 'farm audit trigger (IRONFARM_AUDIT) - auditing now');
+    try { await auditFarms(bot, say); } catch (e) { log(name, 'farm audit error:', e.message); }
+    log(name, 'farm audit done');
+  })();
+}
+
+// ---------------- Night Horror Ambience (owner order 2026-12-04) --------
+// Runs on Rasel (OP) only. At in-game night (13000-23000 ticks) and only
+// while a real player is in the server: spooky vanilla sounds every 45-90 s,
+// occasional thunder weather and short darkness pulses, and deep-night
+// warning lines rotated between Rasel / Imran / Nabil. Best-effort: every
+// step is try/catch and nothing here can crash the bot.
+const HORROR_SOUNDS = ['minecraft:entity.warden.heartbeat', 'minecraft:ambient.cave', 'minecraft:entity.warden.distant_anger', 'minecraft:entity.enderman.stare'];
+const HORROR_LINES = [
+  'Baire kichu ekta hatchhe... shobai druto bunker e dhuko!',
+  'Raat govir hochhe - keu bair hobe na, bunker er bhetore thako.',
+  'Shunte pachho? Kothao ekta shobdo holo... shobai sabdhan!',
+  'Ondhokar ghoniye aschhe - bunker er dorja bondho rakho.',
+];
+function startHorrorDirector(bot, say, name) {
+  let nextSound = 0, nextThunder = 0, nextDark = 0, nextWarn = 0;
+  log(name, 'horror director active (night ambience module)');
+  const timer = setInterval(() => {
+    try {
+      if (!bot.entity || !bot.time) return;
+      const t = bot.time.timeOfDay;
+      if (!(t >= 13000 && t <= 23000)) return;
+      const real = Object.keys(bot.players || {}).filter((pn) => !ALL_SET.has(pn));
+      if (!real.length) return;
+      const now = Date.now();
+      if (now >= nextSound) {
+        nextSound = now + 45000 + Math.random() * 45000;
+        const snd = HORROR_SOUNDS[Math.floor(Math.random() * HORROR_SOUNDS.length)];
+        say('/playsound ' + snd + ' master @a');
+        log(name, 'horror: played', snd, 'for', real.join(','));
+        if (now >= nextThunder && Math.random() < 0.35) { nextThunder = now + 360000; say('/weather thunder 120'); log(name, 'horror: thunder weather set for 120s'); }
+        if (now >= nextDark && Math.random() < 0.3) { nextDark = now + 300000; say('/effect give @a minecraft:darkness 4 0 true'); log(name, 'horror: darkness pulse 4s on @a'); }
+      }
+      if (t >= 18000 && now >= nextWarn) {
+        nextWarn = now + 180000;
+        const speakers = ['Rasel', 'Imran', 'Nabil'];
+        const sp = speakers[Math.floor(Math.random() * speakers.length)];
+        const line = HORROR_LINES[Math.floor(Math.random() * HORROR_LINES.length)];
+        if (BOT_CHAT[sp]) BOT_CHAT[sp](line);
+        log(name, 'horror: deep-night warning by', sp, '-', line);
+      }
+    } catch (e) { /* horror is best-effort */ }
+  }, 15000);
+  bot.once('end', () => clearInterval(timer));
+}
+
+// ---------------- Bunker reset + schematic import (owner order 2026-12-04)
+// Env-triggered one-time ops, run by Imran (scanning) with Rasel (OP)
+// speaking the commands. BUNKER_RESET=1 wipes the old command-built bunker
+// box completely to air (including any barrier / light / structure_void
+// blocks) and verifies zero residual blocks. SCHEM_PASTE=<name> loads
+// plugins/WorldEdit/schematics/<name>.schem via Rasel's WorldEdit commands
+// and pastes it at a cleared footprint east of the compound, then diff-scans
+// the area to verify what actually landed and where.
+let bunkerOpsDone = false;
+function startBunkerOpsTrigger(bot, say, name) {
+  const doReset = process.env.BUNKER_RESET === '1';
+  const schem = (process.env.SCHEM_PASTE || '').trim();
+  if (!doReset && !schem) return;
+  (async () => {
+    await sleep(process.env.IRONFARM_AUDIT === '1' ? 360000 : 100000);
+    if (bunkerOpsDone || !bot.entity) return;
+    bunkerOpsDone = true;
+    log(name, 'bunker ops trigger - reset:', doReset, 'schem:', schem || '(none)');
+    try { await runBunkerOps(bot, say, doReset, schem); } catch (e) { log(name, 'bunker ops error:', e.message); }
+    log(name, 'bunker ops done');
+  })();
+}
+
+async function runBunkerOps(bot, say, doReset, schemName) {
+  const raselSay = BOT_CHAT.Rasel;
+  if (!raselSay || !Vec3) { log('Imran', 'bunker ops aborted: Rasel offline or Vec3 missing'); return; }
+  if (doReset) {
+    raselSay('/tp Imran 84 60 -40');
+    await sleep(4000);
+    raselSay('/fill 76 43 -48 92 55 -32 air');
+    await sleep(3000);
+    raselSay('/fill 82 44 -49 86 70 -45 air');
+    await sleep(3000);
+    let residual = 0; const invis = { barrier: 0, light: 0, structure_void: 0 };
+    for (let x = 76; x <= 92; x++) for (let y = 43; y <= 55; y++) for (let z = -48; z <= -32; z++) {
+      try { const b = bot.blockAt(new Vec3(x, y, z)); if (b && b.name !== 'air') { residual++; if (Object.prototype.hasOwnProperty.call(invis, b.name)) invis[b.name]++; } } catch (e) { /* unreadable cell */ }
+    }
+    log('Imran', 'bunker reset verified: residual non-air blocks in old bunker box =', residual, '| invisible types:', JSON.stringify(invis));
+    say('Purono bunker puropuri clean kore diyechi - residual block: ' + residual);
+  }
+  if (schemName) {
+    const AX = 125, AZ = -40;
+    raselSay('/tp Imran ' + AX + ' 85 ' + AZ);
+    await sleep(5000);
+    let groundY = -1;
+    for (let y = 95; y >= 35; y--) { try { const b = bot.blockAt(new Vec3(AX, y, AZ)); if (b && b.boundingBox === 'block') { groundY = y; break; } } catch (e) { /* keep scanning */ } }
+    if (groundY < 0) { log('Imran', 'schem paste aborted: no ground found at', AX, AZ); return; }
+    log('Imran', 'schem paste site ground at', AX, AZ, 'is y =', groundY);
+    const X0 = AX - 15, X1 = AX + 15, Y0 = groundY - 12, Y1 = groundY + 10, Z0 = AZ - 15, Z1 = AZ + 15;
+    const before = new Map();
+    for (let x = X0; x <= X1; x++) for (let y = Y0; y <= Y1; y++) for (let z = Z0; z <= Z1; z++) {
+      try { const b = bot.blockAt(new Vec3(x, y, z)); if (b && b.name !== 'air') before.set(x + ',' + y + ',' + z, b.name); } catch (e) { /* skip */ }
+    }
+    // Schematic facts (parsed from bunker.schem): 15x15x7, Offset [0,0,0],
+    // so the min corner lands exactly at Rasel's paste position. Aim: the
+    // bunker top (pasteY+6) sits flush at groundY, entrance opening at the
+    // surface. Pre-clear exactly that landing box (+1 margin) to air, then
+    // paste WITHOUT -a so the schematic's own air carves the rooms hollow
+    // (owner adjustment 2026-12-04: offset-matched fill + plain //paste).
+    const pasteY = groundY - 6;
+    log('Imran', 'schem expected landing box: x', AX + '..' + (AX + 14), '| y', pasteY + '..' + (pasteY + 6), '| z', AZ + '..' + (AZ + 14));
+    raselSay('/fill ' + (AX - 1) + ' ' + (pasteY - 1) + ' ' + (AZ - 1) + ' ' + (AX + 15) + ' ' + groundY + ' ' + (AZ + 15) + ' air');
+    await sleep(3000);
+    raselSay('/tp Rasel ' + AX + ' ' + pasteY + ' ' + AZ);
+    await sleep(3000);
+    raselSay('//schem load ' + schemName);
+    await sleep(2500);
+    raselSay('//paste');
+    await sleep(6000);
+    let changed = 0, inv = 0, minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9, minZ = 1e9, maxZ = -1e9;
+    for (let x = X0; x <= X1; x++) for (let y = Y0; y <= Y1; y++) for (let z = Z0; z <= Z1; z++) {
+      try {
+        const b = bot.blockAt(new Vec3(x, y, z));
+        const nowName = b ? b.name : 'air';
+        const was = before.get(x + ',' + y + ',' + z) || 'air';
+        if (nowName !== was && nowName !== 'air') {
+          changed++;
+          if (nowName === 'barrier' || nowName === 'light' || nowName === 'structure_void') inv++;
+          if (x < minX) minX = x; if (x > maxX) maxX = x;
+          if (y < minY) minY = y; if (y > maxY) maxY = y;
+          if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+        }
+      } catch (e) { /* skip */ }
+    }
+    if (changed > 0) {
+      log('Imran', 'schem paste verified:', changed, 'new blocks | bounds x', minX + '..' + maxX, '| y', minY + '..' + maxY, '| z', minZ + '..' + maxZ, '| invisible-type blocks:', inv);
+      log('Imran', 'schem bunker tp point:', Math.round((minX + maxX) / 2), maxY + 2, Math.round((minZ + maxZ) / 2));
+      say('Notun schematic bunker paste hoyeche - ' + changed + ' block, coordinates log e diyechi.');
+    } else {
+      log('Imran', 'schem paste WARNING: 0 new blocks detected - load name or paste position may be wrong');
+      say('Schematic paste e somossa - 0 block bosheche, log check korchi.');
+    }
+  }
+}
+
 function aliveBehavior(name) {
   const role = ROLE_OF[name] || 'citizen';
   return (bot, say) => async () => {
@@ -1776,6 +2196,27 @@ function aliveBehavior(name) {
     if (name === 'Imran') startRepairDuty(bot, say, name); // role lock: Imran alone builds and repairs; police/citizens never touch blocks
     if (name === 'Imran') startIronFarmAutoTrigger(bot, say, name); // no-op unless IRONFARM_ONCE=1
     if (name === 'Imran') startBuildOnceTrigger(bot, say, name); // no-op unless BOT_BUILD_ONCE is set
+    if (name === 'Imran') startFarmAuditTrigger(bot, say, name); // no-op unless IRONFARM_AUDIT=1
+    if (name === 'Imran') startBunkerOpsTrigger(bot, say, name); // no-op unless BUNKER_RESET=1 / SCHEM_PASTE set
+    if (name === 'Rasel') startHorrorDirector(bot, say, name); // night horror ambience
+    // Weather reaction: rain sends the bot under cover at the compound,
+    // with an occasional natural comment (5-minute per-bot cooldown).
+    let lastRainLine = 0;
+    try {
+      bot.on('rain', () => {
+        try {
+          if (bot.rainState) {
+            bot.__shelter = true;
+            if (Date.now() - lastRainLine > 300000 && Math.random() < 0.6) {
+              lastRainLine = Date.now();
+              say(RAIN_LINES[Math.floor(Math.random() * RAIN_LINES.length)]);
+            }
+          } else {
+            bot.__shelter = false;
+          }
+        } catch (e) { /* weather is best-effort */ }
+      });
+    } catch (e) { /* no weather events on this version */ }
     const patrolOffsets = [[14, 0], [0, 14], [-14, 0], [0, -14], [10, 10], [-10, -10], [18, -6], [-6, 18]];
     let patrolIdx = Math.floor(Math.random() * patrolOffsets.length);
     let lastDialogue = 0;
@@ -1783,6 +2224,42 @@ function aliveBehavior(name) {
       await sleep(10000 + Math.random() * 8000);
       if (!bot.entity) break;
       if (bot.__busyBuild) continue; // do not wander off mid-build
+      if (bot.__follow) continue; // the follow engine owns movement right now
+      // Daily routine: morning work, midday plaza, night quarters/bunker
+      // (police keep patrolling). On a phase change, Rasel teleports the
+      // bot to its phase centre if it is far away - no long stuck walks.
+      try {
+        const phase = routinePhase(bot);
+        if (phase !== bot.__phase) {
+          const firstPhase = !bot.__phase;
+          bot.__phase = phase;
+          bot.__center = phaseCenterFor(role, phase);
+          log(name, 'routine:', phase, '- centre', bot.__center.x + ',' + bot.__center.z);
+          if (phase === 'morning' && bot.isSleeping) { try { await bot.wake(); } catch (e) {} }
+          if (!firstPhase && bot.entity) {
+            const pos = bot.entity.position;
+            if (Math.hypot(pos.x - bot.__center.x, pos.z - bot.__center.z) > 40 && BOT_CHAT.Rasel) {
+              BOT_CHAT.Rasel('/tp ' + name + ' ' + bot.__center.x + ' 72 ' + bot.__center.z);
+              await sleep(2500);
+            }
+          }
+        }
+        if (bot.__shelter) bot.__center = { x: COMPOUND.x, z: COMPOUND.z };
+        // Night rest for non-police: sleep in a quarters bed when one is
+        // within reach; otherwise rest quietly at the centre.
+        if (bot.__phase === 'night' && role !== 'police') {
+          if (bot.isSleeping) continue;
+          try {
+            const pos = bot.entity.position;
+            let bed = null;
+            for (let dx = -4; dx <= 4 && !bed; dx++) for (let dz = -4; dz <= 4 && !bed; dz++) for (let dy = -1; dy <= 1 && !bed; dy++) {
+              const b = bot.blockAt(pos.offset(dx, dy, dz));
+              if (b && b.name === 'white_bed') bed = b;
+            }
+            if (bed) { await bot.sleep(bed).catch(() => {}); if (bot.isSleeping) continue; }
+          } catch (e) { /* rest standing if no bed works */ }
+        }
+      } catch (e) { /* routine is best-effort */ }
       try {
         // Glance at a nearby player now and then.
         const players = Object.values(bot.players)
@@ -1790,6 +2267,15 @@ function aliveBehavior(name) {
         if (players.length && Math.random() < 0.45) {
           const p = players[Math.floor(Math.random() * players.length)];
           await bot.lookAt(p.entity.position.offset(0, 1.6, 0)).catch(() => {});
+          // Micro-behaviour: a quick sneak "hello" when a player is close.
+          try {
+            if (p.entity.position.distanceTo(bot.entity.position) < 4.5
+                && Date.now() - (bot.__lastSneak || 0) > 60000) {
+              bot.__lastSneak = Date.now();
+              bot.setControlState('sneak', true);
+              setTimeout(() => { try { bot.setControlState('sneak', false); } catch (e) {} }, 900);
+            }
+          } catch (e) { /* sneak is best-effort */ }
           await sleep(1200);
         }
         if (!bot.entity) break;
@@ -1815,17 +2301,33 @@ function aliveBehavior(name) {
           maxMs = 7000;
           log(name, 'PATROL -> point', patrolIdx, 'at', Math.round(target.x) + ',' + Math.round(target.z));
         } else if (role === 'builder') {
+          const c = bot.__center || CITY_ANCHOR;
           target = {
-            x: CITY_ANCHOR.x + (Math.random() - 0.5) * 18,
-            z: CITY_ANCHOR.z + (Math.random() - 0.5) * 18,
+            x: c.x + (Math.random() - 0.5) * 18,
+            z: c.z + (Math.random() - 0.5) * 18,
           };
         } else {
+          const c = bot.__center || CITY_ANCHOR;
           target = {
-            x: CITY_ANCHOR.x + (Math.random() - 0.5) * 28,
-            z: CITY_ANCHOR.z + (Math.random() - 0.5) * 28,
+            x: c.x + (Math.random() - 0.5) * 28,
+            z: c.z + (Math.random() - 0.5) * 28,
           };
         }
         await walkToward(bot, target, { maxMs, stopDist: 1.6 });
+        // Bot-to-bot banter: one bot starts a short exchange, the named
+        // bot answers a few seconds later. Server-wide cooldown ~2 min.
+        const bnow = Date.now();
+        if (pendingBanter && pendingBanter.to === name && bnow - pendingBanter.at < 25000) {
+          pendingBanter = null;
+          lastBanterAt = bnow;
+          say(BANTER_REPLIES[Math.floor(Math.random() * BANTER_REPLIES.length)]);
+        } else if (!pendingBanter && bnow - lastBanterAt > 140000 && Math.random() < 0.22) {
+          const others = ALL_BOT_NAMES.filter((n) => n !== name);
+          const other = others[Math.floor(Math.random() * others.length)];
+          pendingBanter = { to: other, at: bnow };
+          lastBanterAt = bnow;
+          say(other + ', ' + BANTER_LINES[Math.floor(Math.random() * BANTER_LINES.length)]);
+        }
         // Occasional role-play line (at most ~once a minute per bot).
         const now = Date.now();
         if (now - lastDialogue > 65000 && Math.random() < 0.35) {
@@ -1853,6 +2355,60 @@ function aliveBehavior(name) {
       } catch (e) { /* next cycle */ }
     }
   };
+}
+
+// ---------------- Safety supervisor ----------------
+// Every 5 s: derive real-player presence from any connected bot; every 25 s
+// (when no bot is connected) ping the server status instead. Enforces the
+// gate on live bots: anyone not allowed online is disconnected with the
+// reason logged. Bots that are offline re-check via their reconnect loop.
+if (!SAFETY_OFF) {
+  setInterval(() => {
+    try {
+      const liveNames = Object.keys(LIVE_BOTS);
+      if (liveNames.length) {
+        const real = new Set();
+        for (const n of liveNames) {
+          const b = LIVE_BOTS[n];
+          if (!b || !b.players) continue;
+          for (const pn of Object.keys(b.players)) if (!ALL_SET.has(pn)) real.add(pn);
+        }
+        if (real.size) {
+          SAFETY.gateOpen = true; SAFETY.emptySince = 0;
+          SAFETY.bossOnline = [...real].some((pn) => PM_NAMES.has(pn));
+        } else {
+          if (!SAFETY.emptySince) SAFETY.emptySince = Date.now();
+          if (Date.now() - SAFETY.emptySince > 10000) SAFETY.gateOpen = false;
+        }
+      }
+      for (const n of Object.keys(LIVE_BOTS)) {
+        if (!botAllowedOnline(n)) {
+          log(n, 'SAFETY disconnect:', safetyBlockReason(n));
+          try { LIVE_BOTS[n].end(); } catch (e) { /* already closed */ }
+        }
+      }
+    } catch (e) { log('SAFETY supervisor error:', e.message); }
+  }, 5000);
+  setInterval(() => {
+    try {
+      if (Object.keys(LIVE_BOTS).length || SAFETY.pingBusy || !mcPing || inQuietHours()) return;
+      SAFETY.pingBusy = true;
+      mcPing.ping({ host: SERVER_HOST, port: SERVER_PORT, version: VERSION }, (err, res) => {
+        SAFETY.pingBusy = false;
+        if (err || !res || !res.players) { if (SAFETY.gateOpen) log('SAFETY: server status ping failed - gate closed'); SAFETY.gateOpen = false; return; }
+        const online = res.players.online || 0;
+        if (online >= 1) {
+          if (!SAFETY.gateOpen) log('SAFETY: real player detected via status ping (', online, 'online ) - gate open, bots joining');
+          SAFETY.gateOpen = true;
+          const sample = (res.players.sample || []).map((x) => x && x.name).filter(Boolean);
+          SAFETY.bossOnline = sample.length ? sample.some((pn) => PM_NAMES.has(pn)) : true;
+        } else if (SAFETY.gateOpen) { SAFETY.gateOpen = false; log('SAFETY: server online but empty - gate closed'); }
+      });
+    } catch (e) { SAFETY.pingBusy = false; }
+  }, 25000);
+  log('SAFETY gate active: presence gate + sentinel + shift rotation + quiet hours 03:00-06:00 Dhaka + lag guard');
+} else {
+  log('SAFETY gate DISABLED by SAFETY_GATE=0 (controlled test session only)');
 }
 
 // ---------------- Launch ----------------
