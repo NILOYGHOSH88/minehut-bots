@@ -103,8 +103,8 @@ function botAllowedOnline(name) {
   return true;
 }
 function safetyBlockReason(name) {
-    if (inQuietHours()) return 'quiet hours - keeper only (' + sentinelName() + ')';
-    if (!SAFETY.gateOpen) return 'no real player in server - keeper only (' + sentinelName() + ')';
+  if (inQuietHours()) return 'quiet hours - keeper only (' + sentinelName() + ')';
+  if (!SAFETY.gateOpen) return 'no real player in server - keeper only (' + sentinelName() + ')';
   if (botResting(name)) return 'shift rotation rest';
   if (!SAFETY.bossOnline && name !== sentinelName()) return 'boss offline - sentinel only (' + sentinelName() + ')';
   return 'allowed';
@@ -594,6 +594,7 @@ async function askLLMOnce(botName, fromUser, question, model) {
 // reconnect with backoff. Behavior is attached by the role functions.
 function createKeeper(name, onSpawn) {
   let backoff = 60000;
+  let throttled = false; // Patch 31 - Aternos connection-throttle awareness
   let reconnectTimer = null;
   let stopped = false;
 
@@ -719,11 +720,12 @@ function createKeeper(name, onSpawn) {
       }
     });
     bot.on('login', () => log(name, 'LOGIN OK'));
-    bot.on('message', (msg) => { try { const t = msg.toString(); if (/TPS from|Filled|Summoned|NPC|weapon|Weapon|AK-47/i.test(t)) log(name, 'server msg:', t.slice(0, 220)); } catch (e) { /* ignore */ } });
+    bot.on('message', (msg) => { try { const t = msg.toString(); if (process.env.MSG_CAPTURE === '1') { log(name, 'msg:', t.slice(0, 200)); return; } if (/TPS from|Filled|Summoned|NPC|Changed the block|weapon|Weapon|AK-47|region|Region|permission|Set .* to true/i.test(t)) log(name, 'server msg:', t.slice(0, 220)); } catch (e) { /* ignore */ } });
     bot.on('kicked', (r) => {
       let s;
       try { s = JSON.stringify(r); } catch (e) { s = String(r); }
       log(name, 'kicked (full reason):', s);
+      if (/throttl/i.test(s)) { throttled = true; log(name, 'throttle kick noted - next reconnect will wait 150s+'); }
     });
     bot.on('error', (e) => log(name, 'error:', e.message));
     bot.on('end', (reason) => {
@@ -732,8 +734,11 @@ function createKeeper(name, onSpawn) {
       clearInterval(tickTimer);
       if (LIVE_BOTS[name] === bot) delete LIVE_BOTS[name];
       if (stopped) return;
-      log(name, 'disconnected (', String(reason), '), reconnecting in', Math.round(backoff / 1000), 's');
-      reconnectTimer = setTimeout(start, backoff);
+      let delay = backoff;
+      if (throttled) { delay = 150000 + Math.floor(Math.random() * 25000); throttled = false; log(name, 'throttle backoff applied:', Math.round(delay / 1000), 's'); }
+      else { delay = backoff + Math.floor(Math.random() * 15000); }
+      log(name, 'disconnected (', String(reason), '), reconnecting in', Math.round(delay / 1000), 's');
+      reconnectTimer = setTimeout(start, delay);
       backoff = Math.min(backoff * 1.6, 120000);
     });
   }
@@ -2103,6 +2108,8 @@ function startHorrorDirector(bot, say, name) {
         log(name, 'horror: played', snd, 'for', real.join(','));
         if (now >= nextThunder && Math.random() < 0.35) { nextThunder = now + 360000; say('/weather thunder 120'); log(name, 'horror: thunder weather set for 120s'); }
         if (now >= nextDark && Math.random() < 0.3) { nextDark = now + 300000; say('/effect give @a minecraft:darkness 4 0 true'); log(name, 'horror: darkness pulse 4s on @a'); }
+        if (Math.random() < 0.45) { say('/execute at ' + real[0] + ' run particle minecraft:ash ~ ~1.5 ~ 3 2 3 0.02 30'); log(name, 'horror: ash particles around', real[0]); }
+        if (Math.random() < 0.22) { say('/playsound minecraft:entity.lightning_bolt.thunder master @a ~ ~ ~ 0.5 0.6'); log(name, 'horror: distant thunder sound'); }
       }
       if (t >= 17500 && now >= nextBloodMoon) {
         nextBloodMoon = now + 1200000;
@@ -2422,6 +2429,412 @@ async function runZombieFix(bot, say) {
   log('Imran', 'zombiefix check:', JSON.stringify(cnt));
 }
 
+// ---------------- Iron farm zombie fix v2 (prepared 2026-12-04) ---------
+// Env ZOMBIE_FIX2=1, run by Imran. The helmet zombie also vanished within
+// 60s, so v2 removes every damage/escape route at once: plug floor gaps,
+// seal wall gaps with glass (fill ... replace air only), put a solid roof
+// block over the zombie cell, then summon with Invulnerable + Persistence.
+let zombieFix2Done = false;
+function startZombieFix2Trigger(bot, say, name) {
+  if (process.env.ZOMBIE_FIX2 !== '1') return;
+  (async () => {
+    await sleep(60000);
+    if (zombieFix2Done || !bot.entity) return;
+    zombieFix2Done = true;
+    log(name, 'zombie fix v2 trigger (ZOMBIE_FIX2) - running');
+    try { await runZombieFix2(bot, say); } catch (e) { log(name, 'zombiefix2 error:', e.message); }
+    log(name, 'zombiefix2 done');
+  })();
+}
+
+async function runZombieFix2(bot, say) {
+  if (!Vec3) { log('Imran', 'zombiefix2 aborted: Vec3 missing'); return; }
+  const rsay = (m) => { const f = BOT_CHAT.Rasel; if (f) f(m); else log('Imran', 'zombiefix2: Rasel channel missing'); };
+  let waited = 0;
+  while (waited < 150000) {
+    const at = SPAWN_AT.Rasel || 0;
+    if (at && Date.now() - at > 40000) break;
+    await sleep(5000); waited += 5000;
+  }
+  if (!SPAWN_AT.Rasel || Date.now() - SPAWN_AT.Rasel <= 40000) { log('Imran', 'zombiefix2 ABORT: Rasel never became stable'); return; }
+  rsay('/tp Imran 84 62 -45');
+  let ok = false;
+  for (let i = 0; i < 12; i++) {
+    await sleep(1000);
+    if (!bot.entity) break;
+    const pp = bot.entity.position;
+    if (Math.abs(pp.x - 84) < 7 && Math.abs(pp.z + 45) < 7) { ok = true; break; }
+  }
+  log('Imran', 'zombiefix2 tp to farm confirmed:', ok);
+  if (!ok) return;
+  await sleep(2500);
+  rsay('/fill 83 59 -53 85 59 -51 stone replace air');
+  await sleep(1500);
+  rsay('/fill 83 60 -53 85 61 -51 glass replace air');
+  await sleep(1500);
+  rsay('/setblock 84 60 -52 air');
+  await sleep(800);
+  rsay('/setblock 84 61 -52 air');
+  await sleep(800);
+  rsay('/setblock 84 62 -52 stone');
+  await sleep(1500);
+  rsay('/summon zombie 84 60 -52 {PersistenceRequired:1b,Invulnerable:1b,CanPickUpLoot:0b,CustomName:\'{"text":"FarmZombie"}\',CustomNameVisible:0b,ArmorItems:[{},{},{},{id:"minecraft:iron_helmet",count:1}]}');
+  await sleep(60000);
+  const cnt = { villager: 0, zombie: 0, iron_golem: 0 };
+  try {
+    for (const e of Object.values(bot.entities || {})) {
+      if (!e || !e.position) continue;
+      if (Math.abs(e.position.x - 84) <= 15 && Math.abs(e.position.z + 48) <= 15 && cnt[e.name] !== undefined) cnt[e.name]++;
+    }
+  } catch (e) { /* scan best-effort */ }
+  log('Imran', 'zombiefix2 check:', JSON.stringify(cnt));
+}
+
+// ---------------- Full server fix session (owner order 2026-12-04 22:32) -
+// Env FULL_FIX=1, run by Imran with Rasel (OP) speaking commands, in order:
+//  1) LuckPerms grants so normal players can use CrackShot / Jobs / EliteMobs
+//  2) Re-run the command-built structures' build pass (fills missing cells)
+//  3) Quarters slab cleanup (the leftover audit blocks)
+//  4) Zombie fix v2 (sealed cage + Invulnerable zombie) via runZombieFix2
+//  5) WorldGuard regions + flags on the five key structures
+//  6) Invisible-block purge (barrier / light / structure_void) in 6 areas
+//  7) Guard entity check at the new bunker + bunker block census
+//  8) Rasel /tps
+let fullFixDone = false;
+function startFullFixTrigger(bot, say, name) {
+  if (process.env.FULL_FIX !== '1') return;
+  (async () => {
+    await sleep(90000);
+    if (fullFixDone || !bot.entity) return;
+    fullFixDone = true;
+    log(name, 'full fix trigger (FULL_FIX) - running');
+    try { await runFullFix(bot, say); } catch (e) { log(name, 'fullfix error:', e.message); }
+    log(name, 'fullfix done');
+  })();
+}
+
+async function runFullFix(bot, say) {
+  if (!Vec3) { log('Imran', 'fullfix aborted: Vec3 missing'); return; }
+  const rsay = (m) => { const f = BOT_CHAT.Rasel; if (f) f(m); else log('Imran', 'fullfix: Rasel channel missing for:', m); };
+  let waited = 0;
+  while (waited < 150000) {
+    const at = SPAWN_AT.Rasel || 0;
+    if (at && Date.now() - at > 40000) break;
+    await sleep(5000); waited += 5000;
+  }
+  if (!SPAWN_AT.Rasel || Date.now() - SPAWN_AT.Rasel <= 40000) { log('Imran', 'fullfix ABORT: Rasel never became stable'); return; }
+  const tpImran = async (x, y, z) => {
+    rsay('/tp Imran ' + x + ' ' + y + ' ' + z);
+    for (let i = 0; i < 12; i++) {
+      await sleep(1000);
+      if (!bot.entity) return false;
+      const pp = bot.entity.position;
+      if (Math.abs(pp.x - x) < 7 && Math.abs(pp.z - z) < 7) { await sleep(2500); return true; }
+    }
+    log('Imran', 'fullfix tp NOT confirmed for', x, y, z);
+    return false;
+  };
+  const scanBox = (x0, y0, z0, x1, y1, z1, pred) => {
+    let n = 0; const by = {};
+    for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) for (let z = z0; z <= z1; z++) {
+      try { const b = bot.blockAt(new Vec3(x, y, z)); if (b && pred(b.name)) { n++; by[b.name] = (by[b.name] || 0) + 1; } } catch (e) { /* skip */ }
+    }
+    return { n, by };
+  };
+  // 1) LuckPerms grants for normal players
+  for (const node of ['crackshot.*', 'jobs.*', 'elitemobs.*']) {
+    rsay('/lp group default permission set ' + node + ' true');
+    await sleep(900);
+  }
+  log('Imran', 'fullfix lp grants sent: crackshot.* jobs.* elitemobs.* -> group default');
+  // 2) structure repair pass (places only missing cells, then verifies)
+  for (const kind of ['goldfarm', 'mobgrinder', 'cropfarm', 'quarters']) {
+    try { const r = await buildStructure(bot, kind, say); log('Imran', 'fullfix repair', kind, JSON.stringify(r || {})); }
+    catch (e) { log('Imran', 'fullfix repair', kind, 'error:', e.message); }
+    await sleep(2000);
+  }
+  // 3) quarters slab cleanup - remove audit debris, protect real structure
+  if (await tpImran(84, 62, -45)) {
+    const TYPES = ['stone_bricks', 'oak_planks', 'oak_fence'];
+    let removed = 0;
+    for (let x = 81; x <= 87; x++) for (let y = 63; y <= 66; y++) for (let z = -53; z <= -44; z++) {
+      try {
+        const b = bot.blockAt(new Vec3(x, y, z));
+        if (!b || !TYPES.includes(b.name)) continue;
+        const below = bot.blockAt(new Vec3(x, y - 1, z));
+        const floating = !below || below.name === 'air';
+        if (x <= 83 || z <= -50 || floating) { rsay('/setblock ' + x + ' ' + y + ' ' + z + ' air'); removed++; await sleep(300); }
+      } catch (e) { /* skip */ }
+    }
+    await sleep(1500);
+    const left = scanBox(81, 63, -53, 87, 66, -44, (nm) => nm !== 'air');
+    log('Imran', 'fullfix slab cleanup: removed', removed, '| non-air left in slab:', left.n, JSON.stringify(left.by));
+  }
+  // 4) zombie fix v2 (sealed cage + invulnerable zombie)
+  try { await runZombieFix2(bot, say); } catch (e) { log('Imran', 'fullfix zombiefix2 error:', e.message); }
+  // 5) WorldGuard regions on the five key structures
+  const REGIONS = [
+    ['bunker_new', [123, 50, -42], [141, 70, -24]],
+    ['ironfarm', [80, 58, -54], [88, 66, -43]],
+    ['goldfarm', [95, 58, -45], [103, 72, -34]],
+    ['quarters', [83, 58, -50], [90, 68, -43]],
+    ['grinder', [89, 58, -42], [95, 73, -35]],
+  ];
+  for (const [rn, p1, p2] of REGIONS) {
+    rsay('//pos1 ' + p1.join(','));
+    await sleep(600);
+    rsay('//pos2 ' + p2.join(','));
+    await sleep(600);
+    rsay('/rg define ' + rn);
+    await sleep(900);
+    rsay('/rg flag ' + rn + ' creeper-explosion deny');
+    await sleep(600);
+    rsay('/rg flag ' + rn + ' tnt deny');
+    await sleep(600);
+    rsay('/rg flag ' + rn + ' build deny');
+    await sleep(600);
+    rsay('/rg addmember ' + rn + ' Imran');
+    await sleep(600);
+    rsay('/rg addowner ' + rn + ' ADMIN_NILOY');
+    await sleep(600);
+    log('Imran', 'fullfix wg region sent:', rn);
+  }
+  // 6) invisible-block purge in six areas
+  const INVIS_TYPES = ['barrier', 'light', 'structure_void'];
+  const AREAS = [
+    ['bunker_new', [132, 64, -33], [124, 54, -41, 140, 62, -25]],
+    ['spawn', [-66, 66, -40], [-81, 58, -55, -51, 78, -25]],
+    ['quarters', [86, 66, -46], [84, 60, -49, 89, 65, -44]],
+    ['ironfarm', [84, 62, -45], [81, 60, -53, 87, 62, -44]],
+    ['goldfarm', [98, 66, -40], [96, 60, -44, 102, 69, -35]],
+    ['grinder', [92, 71, -38], [90, 60, -41, 94, 70, -36]],
+  ];
+  for (const [label, tp, bx] of AREAS) {
+    if (!await tpImran(tp[0], tp[1], tp[2])) { log('Imran', 'fullfix invis', label, 'skipped - tp failed'); continue; }
+    const before = scanBox(bx[0], bx[1], bx[2], bx[3], bx[4], bx[5], (nm) => INVIS_TYPES.includes(nm));
+    if (before.n > 0) {
+      for (const t of INVIS_TYPES) {
+        if (before.by[t]) { rsay('/fill ' + bx[0] + ' ' + bx[1] + ' ' + bx[2] + ' ' + bx[3] + ' ' + bx[4] + ' ' + bx[5] + ' air replace ' + t); await sleep(1200); }
+      }
+      await sleep(1000);
+    }
+    const after = scanBox(bx[0], bx[1], bx[2], bx[3], bx[4], bx[5], (nm) => INVIS_TYPES.includes(nm));
+    log('Imran', 'fullfix invis', label, ': before', before.n, JSON.stringify(before.by), '-> after', after.n, JSON.stringify(after.by));
+    if (label === 'bunker_new') {
+      const census = scanBox(bx[0], bx[1], bx[2], bx[3], bx[4], bx[5], (nm) => nm !== 'air');
+      log('Imran', 'fullfix bunker census: non-air blocks in paste bounds =', census.n);
+    }
+  }
+  // 7) guard entity check
+  if (await tpImran(132, 64, -33)) {
+    const seen = [];
+    try {
+      for (const e of Object.values(bot.entities || {})) {
+        if (!e || !e.position) continue;
+        const d = e.position.distanceTo(bot.entity.position);
+        if (d < 25 && (e.username || e.name)) seen.push((e.username || e.name) + '@' + Math.round(d) + 'm');
+      }
+    } catch (e) { /* best effort */ }
+    log('Imran', 'fullfix entities near bunker:', JSON.stringify(seen));
+  }
+  // 8) TPS via Rasel
+  rsay('/tps');
+  await sleep(4000);
+  log('Imran', 'fullfix main sequence complete');
+}
+
+// ---------------- Normal-player plugin test (owner order 2026-12-04) ----
+// Env PLAYER_TEST=1, run by Sabbir (a NON-OP citizen bot): tries the exact
+// commands normal players use - /shot list, /shot get, /jobs, /elitemobs -
+// with MSG_CAPTURE=1 his message feed shows grants vs permission denials.
+let playerTestDone = false;
+function startPlayerTestTrigger(bot, say, name) {
+  if (process.env.PLAYER_TEST !== '1') return;
+  (async () => {
+    await sleep(600000);
+    if (playerTestDone || !bot.entity) return;
+    playerTestDone = true;
+    log(name, 'player test trigger (PLAYER_TEST) - running as non-OP citizen');
+    const cmds = ['/shot list', '/shot get AK-47', '/jobs browse', '/jobs join farmer', '/elitemobs', '/spawn'];
+    for (const c of cmds) {
+      try { say(c); log(name, 'player test sent:', c); } catch (e) { /* ignore */ }
+      await sleep(6000);
+    }
+    log(name, 'player test done');
+  })();
+}
+
+// ---------------- Cinematic horror decor (owner order 2026-12-04 22:37) --
+// Env DECOR=1, run by Imran; Rasel (OP) speaks the commands so every placed
+// block leaves "Changed the block" feedback. Weathered paths between the
+// bunker, quarters and farms; bunker-edge dressing; soul-lantern lamp
+// posts; covered-campfire smoke; warning signs; scattered props.
+let decorDone = false;
+function startDecorTrigger(bot, say, name) {
+  if (process.env.DECOR !== '1') return;
+  (async () => {
+    await sleep(120000);
+    if (decorDone || !bot.entity) return;
+    decorDone = true;
+    log(name, 'decor trigger (DECOR) - running');
+    try { await runDecor(bot, say); } catch (e) { log(name, 'decor error:', e.message); }
+    log(name, 'decor done');
+  })();
+}
+
+async function runDecor(bot, say) {
+  if (!Vec3) { log('Imran', 'decor aborted: Vec3 missing'); return; }
+  const rsay = (m) => { const f = BOT_CHAT.Rasel; if (f) f(m); else log('Imran', 'decor: Rasel channel missing for:', m); };
+  let waited = 0;
+  while (waited < 150000) {
+    const at = SPAWN_AT.Rasel || 0;
+    if (at && Date.now() - at > 40000) break;
+    await sleep(5000); waited += 5000;
+  }
+  if (!SPAWN_AT.Rasel || Date.now() - SPAWN_AT.Rasel <= 40000) { log('Imran', 'decor ABORT: Rasel never became stable'); return; }
+  const hash = (x, z) => { let h = (x * 374761393 + z * 668265263) ^ 0x5bf03635; h = (h ^ (h >> 13)) * 1274126177; return (((h ^ (h >> 16)) >>> 0) % 100) / 100; };
+  const groundY = (x, z) => {
+    for (let y = 84; y >= 48; y--) {
+      try { const b = bot.blockAt(new Vec3(x, y, z)); if (b && b.name !== 'air' && !b.name.includes('leaves') && !b.name.includes('log')) return y; } catch (e) { return -1; }
+    }
+    return -1;
+  };
+  const tpNear = async (x, z) => {
+    const gy = groundY(x, z);
+    rsay('/tp Imran ' + x + ' ' + ((gy > 0 ? gy : 66) + 2) + ' ' + z);
+    await sleep(2600);
+  };
+  const setb = async (x, y, z, block, ms) => { rsay('/setblock ' + x + ' ' + y + ' ' + z + ' ' + block); await sleep(ms || 240); };
+  const counts = { path: 0, pathSkip: 0, lamps: 0, ring: 0, torchesPurged: 0, props: 0, signs: 0, smoke: 0 };
+
+  // -- torch purge around the bunker (dim the copy-paste brightness) ------
+  await tpNear(132, -33);
+  for (let x = 120; x <= 145; x++) for (let y = 56; y <= 74; y++) for (let z = -45; z <= -22; z++) {
+    try { const b = bot.blockAt(new Vec3(x, y, z)); if (b && (b.name === 'torch' || b.name === 'wall_torch')) { await setb(x, y, z, 'air', 150); counts.torchesPurged++; } } catch (e) { /* skip */ }
+  }
+  log('Imran', 'decor torches purged near bunker:', counts.torchesPurged);
+
+  // -- weathered paths ------------------------------------------------------
+  const PATH_MATS = ['cobblestone', 'cobblestone', 'mossy_cobblestone', 'gravel', 'coarse_dirt'];
+  const REPLACEABLE = ['grass_block', 'dirt', 'coarse_dirt', 'gravel', 'stone', 'sand', 'podzol', 'dirt_path', 'moss_block'];
+  const segments = [
+    [[134, -33], [100, -40]],
+    [[100, -40], [88, -44]],
+    [[95, -41], [92, -38]],
+  ];
+  const pathPts = [];
+  for (const [[x0, z0], [x1, z1]] of segments) {
+    const steps = Math.max(Math.abs(x1 - x0), Math.abs(z1 - z0));
+    let sinceTp = 99;
+    for (let i = 0; i <= steps; i++) {
+      const cx = Math.round(x0 + (x1 - x0) * i / steps);
+      const cz = Math.round(z0 + (z1 - z0) * i / steps);
+      if (sinceTp > 11) { await tpNear(cx, cz); sinceTp = 0; }
+      sinceTp++;
+      const dx = Math.sign(x1 - x0), dz = Math.sign(z1 - z0);
+      const offs = (Math.abs(dx) >= Math.abs(dz)) ? [[0, 0], [0, 1]] : [[0, 0], [1, 0]];
+      for (const [ox, oz] of offs) {
+        const px = cx + ox, pz = cz + oz;
+        const gy = groundY(px, pz);
+        if (gy < 0) { counts.pathSkip++; continue; }
+        let cur = null;
+        try { cur = bot.blockAt(new Vec3(px, gy, pz)); } catch (e) { /* skip */ }
+        if (!cur || !REPLACEABLE.includes(cur.name)) { counts.pathSkip++; continue; }
+        const mat = PATH_MATS[Math.floor(hash(px, pz) * PATH_MATS.length)];
+        await setb(px, gy, pz, mat);
+        counts.path++;
+        if (ox === 0 && oz === 0) pathPts.push([px, gy, pz]);
+      }
+    }
+  }
+  log('Imran', 'decor path placed:', counts.path, 'skipped:', counts.pathSkip);
+
+  // -- lamp posts along the path (some broken) ------------------------------
+  for (let i = 6; i < pathPts.length; i += 13) {
+    const [px, gy, pz] = pathPts[i];
+    await tpNear(px, pz);
+    if (hash(px, pz + 7) < 0.3) {
+      await setb(px, gy + 1, pz, 'oak_fence');
+      await setb(px, gy + 1, pz + 1, 'redstone_torch');
+      counts.lamps++;
+    } else {
+      await setb(px, gy + 1, pz, 'oak_fence');
+      await setb(px, gy + 2, pz, 'oak_fence');
+      await setb(px, gy + 3, pz, 'soul_lantern');
+      counts.lamps++;
+    }
+  }
+  log('Imran', 'decor lamp posts:', counts.lamps);
+
+  // -- bunker ring dressing ---------------------------------------------------
+  await tpNear(132, -33);
+  for (let x = 122; x <= 142; x++) for (let z = -43; z <= -23; z++) {
+    const inner = (x >= 125 && x <= 139 && z >= -40 && z <= -26);
+    if (inner) continue;
+    const h = hash(x * 3, z * 5);
+    if (h > 0.30) continue;
+    const gy = groundY(x, z);
+    if (gy < 0) continue;
+    if (h < 0.10) { await setb(x, gy + 1, z, 'cracked_stone_bricks'); if (h < 0.04) await setb(x, gy + 2, z, 'cracked_stone_bricks'); }
+    else if (h < 0.16) await setb(x, gy + 1, z, 'iron_bars');
+    else if (h < 0.22) await setb(x, gy + 1, z, 'dead_bush');
+    else await setb(x, gy + 1, z, 'cobweb');
+    counts.ring++;
+  }
+  // redstone torches at the gate
+  for (const [gx, gz] of [[141, -35], [141, -31], [143, -33]]) {
+    const gy = groundY(gx, gz);
+    if (gy > 0) { await setb(gx, gy + 1, gz, 'redstone_torch'); counts.ring++; }
+  }
+  log('Imran', 'decor bunker ring props:', counts.ring);
+
+  // -- covered campfire smoke (gate + quarters front) -------------------------
+  for (const [sx, sz] of [[141, -33], [85, -43]]) {
+    await tpNear(sx, sz);
+    const gy = groundY(sx, sz);
+    if (gy < 0) continue;
+    await setb(sx, gy - 1, sz, 'campfire');
+    await setb(sx, gy, sz, 'iron_trapdoor');
+    counts.smoke++;
+    log('Imran', 'decor smoke spot at', sx, gy, sz);
+  }
+
+  // -- warning signs ------------------------------------------------------------
+  const signAt = async (sx, sz, lines) => {
+    await tpNear(sx, sz);
+    const gy = groundY(sx, sz);
+    if (gy < 0) return;
+    await setb(sx, gy + 1, sz, 'oak_sign');
+    const msgs = lines.map((t) => '\'"{\\"text\\":\\"' + t + '\\"}"\'').join(',');
+    rsay('/data merge block ' + sx + ' ' + (gy + 1) + ' ' + sz + ' {front_text:{messages:[' + msgs + ']}}');
+    await sleep(900);
+    counts.signs++;
+    log('Imran', 'decor sign placed at', sx, gy + 1, sz, ':', lines[0]);
+  };
+  await signAt(141, -34, ['RESTRICTED ZONE', 'SECTOR-09', 'QUARANTINE', '']);
+  await signAt(108, -39, ['DO NOT GO OUT', 'AFTER DARK', '', '']);
+  await signAt(87, -43, ['SECTOR-09', 'KEEP OUT', '', '']);
+
+  // -- scattered props along the path ------------------------------------------
+  for (let i = 3; i < pathPts.length; i += 7) {
+    const [px, gy, pz] = pathPts[i];
+    const side = hash(px, pz) < 0.5 ? 1 : -1;
+    const bx = px + side * 2, bz = pz + side;
+    const by = groundY(bx, bz);
+    if (by < 0) continue;
+    const h = hash(bx * 7, bz * 3);
+    await tpNear(bx, bz);
+    if (h < 0.4) await setb(bx, by + 1, bz, 'barrel');
+    else if (h < 0.7) await setb(bx, by + 1, bz, 'cobweb');
+    else await setb(bx, by, bz, 'redstone_wire');
+    counts.props++;
+  }
+  log('Imran', 'decor scattered props:', counts.props);
+  rsay('/tps');
+  await sleep(4000);
+  log('Imran', 'decor counts:', JSON.stringify(counts));
+}
+
 function aliveBehavior(name) {
   const role = ROLE_OF[name] || 'citizen';
   return (bot, say) => async () => {
@@ -2438,6 +2851,10 @@ function aliveBehavior(name) {
     if (name === 'Imran') startOpsFixTrigger(bot, say, name); // no-op unless OPS_FIX=1
     if (name === 'Rasel') startCrackshotTest(bot, say, name); // no-op unless CRACKSHOT_TEST=1
     if (name === 'Imran') startZombieFixTrigger(bot, say, name); // no-op unless ZOMBIE_FIX=1
+    if (name === 'Imran') startZombieFix2Trigger(bot, say, name); // no-op unless ZOMBIE_FIX2=1
+    if (name === 'Imran') startFullFixTrigger(bot, say, name); // no-op unless FULL_FIX=1
+    if (name === 'Sabbir') startPlayerTestTrigger(bot, say, name); // no-op unless PLAYER_TEST=1
+    if (name === 'Imran') startDecorTrigger(bot, say, name); // no-op unless DECOR=1
     if (name === 'Rasel') startHorrorDirector(bot, say, name); // night horror ambience
     // Weather reaction: rain sends the bot under cover at the compound,
     // with an occasional natural comment (5-minute per-bot cooldown).
