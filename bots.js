@@ -1079,23 +1079,34 @@ function startCleanupSweep(bot, say, name) {
   (async () => {
     await sleep(45000); // let chunks around spawn load
     if (!bot.entity || !Vec3) return;
+    log(name, 'gamemode check at cleanup time:', bot.game ? bot.game.gameMode : 'unknown');
     if (!bot.game || bot.game.gameMode !== 'creative') {
       log(name, 'CLEANUP skipped: Imran not in creative mode');
       return;
     }
     try {
       const candidates = [];
-      for (let x = CITY_ANCHOR.x - 20; x <= CITY_ANCHOR.x + 20; x++) {
-        for (let z = CITY_ANCHOR.z - 20; z <= CITY_ANCHOR.z + 20; z++) {
-          const below = bot.blockAt(new Vec3(x, CITY_ANCHOR.y, z));
-          if (below && TEST_MATERIALS.has(below.name)) continue; // column continues into ground = real building
-          const stack = [];
-          for (let y = CITY_ANCHOR.y + 1; y <= CITY_ANCHOR.y + 16; y++) {
-            const b = bot.blockAt(new Vec3(x, y, z));
-            if (b && TEST_MATERIALS.has(b.name)) stack.push({ x, y, z, name: b.name });
-          }
-          if (stack.length && stack.length <= 12) candidates.push(...stack);
+      const seen = new Set();
+      const collectColumn = (x, z, bottomY) => {
+        const below = bot.blockAt(new Vec3(x, bottomY - 1, z));
+        if (below && TEST_MATERIALS.has(below.name)) return; // continues below = real building
+        const stack = [];
+        for (let y = bottomY; y <= bottomY + 16; y++) {
+          const b = bot.blockAt(new Vec3(x, y, z));
+          if (b && TEST_MATERIALS.has(b.name)) stack.push({ x, y, z, name: b.name });
         }
+        if (!stack.length || stack.length > 12) return;
+        for (const c of stack) {
+          const key = posKey(c.x, c.y, c.z);
+          if (!seen.has(key)) { seen.add(key); candidates.push(c); }
+        }
+      };
+      // Targeted box: the exact area where the self-test farm/factory stand
+      // (around -61,66,-46, next to the road/crossing at spawn).
+      for (let x = -75; x <= -47; x++) for (let z = -60; z <= -32; z++) collectColumn(x, z, CITY_ANCHOR.y);
+      // General scan: floating stray blocks around the anchor.
+      for (let x = CITY_ANCHOR.x - 20; x <= CITY_ANCHOR.x + 20; x++) {
+        for (let z = CITY_ANCHOR.z - 20; z <= CITY_ANCHOR.z + 20; z++) collectColumn(x, z, CITY_ANCHOR.y + 1);
       }
       if (!candidates.length) {
         log(name, 'CLEANUP: no stray test blocks found near spawn');
