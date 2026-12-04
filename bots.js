@@ -72,6 +72,35 @@ const HOSTILES = new Set(['zombie', 'zombie_villager', 'husk', 'drowned',
   'skeleton', 'stray', 'wither_skeleton', 'creeper', 'spider', 'cave_spider',
   'witch', 'slime', 'magma_cube', 'phantom', 'pillager', 'vindicator',
   'ravager', 'silverfish', 'blaze', 'ghast', 'piglin_brute', 'hoglin', 'zoglin']);
+let Vec3 = null;
+try { Vec3 = require('vec3').Vec3; } catch (e) { /* vec3 ships with mineflayer; guard anyway */ }
+
+// Role map (owner's assignment, 2026-12-04): Rasel + Karim = police,
+// Imran = builder, Sabbir + Rahim + Nabil = citizens.
+const ROLE_OF = {
+  Rasel: 'police', Karim: 'police', Imran: 'builder',
+  Sabbir: 'citizen', Rahim: 'citizen', Nabil: 'citizen',
+};
+
+// One-time server setup that Rasel (once the owner OPs him in-game) sends
+// from chat, ~1.5 s apart, until LuckPerms confirms. The two creategroup
+// lines make the sequence self-sufficient; every command is idempotent.
+const SETUP_COMMANDS = [
+  '/lp creategroup police',
+  '/lp creategroup citizen',
+  '/lp user Rasel parent set police',
+  '/lp user Karim parent set police',
+  '/lp user Imran parent set citizen',
+  '/lp user Sabbir parent set citizen',
+  '/lp user Rahim parent set citizen',
+  '/lp user Nabil parent set citizen',
+  '/gamemode creative Imran',
+  '/gamemode creative Karim',
+  '/gamemode creative Rasel',
+  '/gamerule mobGriefing false',
+  '/gamerule doFireTick false',
+];
+
 const LINES = [
   'Boss City ta kintu darun hoyeche!',
   'Keu market e jaccho naki?',
@@ -537,19 +566,235 @@ function idleBehavior(name) {
   };
 }
 
+// ---------------- Light alive behaviors (no pathfinder; 512 MB safe) -------
+// Shared micro-movement: short control-state walks + look changes every
+// 10-20 s so nobody looks frozen. Role extras: police fight nearby hostiles
+// and come when called; the builder builds on !build; citizens wander and
+// glance at players. LLM/fallback replies live in createKeeper's chat hook.
+function clearControls(bot) {
+  try {
+    bot.setControlState('forward', false);
+    bot.setControlState('jump', false);
+    bot.setControlState('sprint', false);
+  } catch (e) { /* closing */ }
+}
+
+async function walkToward(bot, target, opts) {
+  const maxMs = (opts && opts.maxMs) || 3000;
+  const stopDist = (opts && opts.stopDist) || 2.2;
+  const started = Date.now();
+  try {
+    while (bot.entity && Date.now() - started < maxMs) {
+      const pos = bot.entity.position;
+      const d = Math.hypot(target.x - pos.x, target.z - pos.z);
+      if (d <= stopDist) break;
+      await bot.lookAt(pos.offset(target.x - pos.x, 1.4, target.z - pos.z)).catch(() => {});
+      bot.setControlState('forward', true);
+      if (Math.random() < 0.06) bot.setControlState('jump', true);
+      await sleep(120);
+      bot.setControlState('jump', false);
+    }
+  } catch (e) { /* entity gone */ } finally {
+    clearControls(bot);
+  }
+}
+
+function startSetupSequence(bot, say) {
+  let done = false;
+  let running = false;
+  bot.on('message', (jsonMsg) => {
+    const t = jsonMsg.toString();
+    if (/set parent|inherits|parent of/i.test(t)) done = true;
+  });
+  const run = async () => {
+    if (running || done) return;
+    running = true;
+    try {
+      for (const cmd of SETUP_COMMANDS) {
+        say(cmd);
+        await sleep(1500);
+      }
+    } catch (e) { /* bot dropped mid-run */ } finally {
+      running = false;
+    }
+  };
+  bot.on('chat', (username, message) => {
+    if (username && !ALL_SET.has(username)
+        && String(message).trim().toLowerCase() === '!setup') run();
+  });
+  (async () => {
+    await sleep(20000);
+    for (let attempt = 1; attempt <= 12 && !done && bot.entity; attempt++) {
+      log('Rasel', 'setup commands attempt', attempt);
+      await run();
+      await sleep(20000); // let LuckPerms replies arrive
+      if (!done) await sleep(25000);
+    }
+    log('Rasel', 'setup sequence ended; LuckPerms success detected:', done);
+  })();
+}
+
+function startPoliceDuty(bot, say, name) {
+  let coming = false;
+  // Come when called by name.
+  bot.on('chat', (username, message) => {
+    if (!username || ALL_SET.has(username) || coming) return;
+    if (!String(message).toLowerCase().includes(name.toLowerCase())) return;
+    const player = bot.players[username];
+    if (player && player.entity) {
+      coming = true;
+      walkToward(bot, player.entity.position, { maxMs: 8000, stopDist: 3 })
+        .finally(() => { coming = false; });
+    }
+  });
+  // Fight hostile mobs that come close.
+  (async () => {
+    while (bot.entity) {
+      await sleep(1000);
+      try {
+        let target = null;
+        let best = 10;
+        for (const e of Object.values(bot.entities)) {
+          if (!e || !e.position || e === bot.entity || !HOSTILES.has(e.name)) continue;
+          const d = e.position.distanceTo(bot.entity.position);
+          if (d < best) { best = d; target = e; }
+        }
+        if (target) {
+          if (best > 2.4) {
+            await walkToward(bot, target.position, { maxMs: 900, stopDist: 2.2 });
+          } else {
+            await bot.lookAt(target.position.offset(0, (target.height || 1) * 0.7, 0), true).catch(() => {});
+            try { bot.attack(target); } catch (e) { /* gone */ }
+          }
+        }
+      } catch (e) { /* next tick */ }
+    }
+  })();
+}
+
+async function buildStructure(bot, kind) {
+  if (!Vec3) return false;
+  if (!bot.game || bot.game.gameMode !== 'creative') {
+    log('Imran', 'build skipped: not in creative mode');
+    return false;
+  }
+  const Item = require('prismarine-item')(bot.version);
+  const itemsByName = bot.registry ? bot.registry.itemsByName
+    : require('minecraft-data')(bot.version).itemsByName;
+  const mat = itemsByName.stone_bricks || itemsByName.oak_planks;
+  if (!mat) return false;
+  await bot.creative.setInventorySlot(36, new Item(mat.id, 1, 0));
+  await sleep(300);
+  const held = bot.inventory.slots[36];
+  if (held) { try { await bot.equip(held, 'hand'); } catch (e) { /* place anyway */ } }
+  const yaw = bot.entity.yaw;
+  const fx = -Math.sin(yaw);
+  const fz = -Math.cos(yaw);
+  const px = -fz;
+  const pz = fx;
+  const origin = bot.entity.position;
+  const frontX = Math.floor(origin.x + fx * 2);
+  const frontZ = Math.floor(origin.z + fz * 2);
+  let groundY = null;
+  for (let y = Math.floor(origin.y) + 1; y >= Math.floor(origin.y) - 6; y--) {
+    const b = bot.blockAt(new Vec3(frontX, y, frontZ));
+    if (b && b.boundingBox === 'block') { groundY = y; break; }
+  }
+  if (groundY === null) groundY = Math.floor(origin.y) - 1;
+  const baseY = groundY + 1;
+  const cells = [];
+  if (kind === 'pillar') {
+    for (let h = 0; h < 3; h++) cells.push([frontX, baseY + h, frontZ]);
+  } else {
+    for (let h = 0; h < 2; h++) {
+      for (let w = -1; w <= 1; w++) {
+        cells.push([frontX + Math.round(px * w), baseY + h, frontZ + Math.round(pz * w)]);
+      }
+    }
+  }
+  cells.sort((a, b) => a[1] - b[1]);
+  let placed = 0;
+  for (const [x, y, z] of cells) {
+    const targetPos = new Vec3(x, y, z);
+    const existing = bot.blockAt(targetPos);
+    if (existing && existing.boundingBox === 'block') { placed++; continue; }
+    const ref = bot.blockAt(targetPos.offset(0, -1, 0));
+    if (!ref || ref.boundingBox !== 'block') continue;
+    try {
+      await bot.placeBlock(ref, new Vec3(0, 1, 0));
+      placed++;
+    } catch (e) { /* skip this cell */ }
+    await sleep(250);
+  }
+  log('Imran', 'build', kind, 'placed', placed, 'blocks');
+  return placed > 0;
+}
+
+function startBuilderDuty(bot, say, name) {
+  let lastBuild = 0;
+  let building = false;
+  bot.on('chat', async (username, message) => {
+    if (!username || ALL_SET.has(username)) return;
+    const m = String(message).trim().toLowerCase();
+    if (!m.startsWith('!build')) return;
+    const kind = m.includes('pillar') ? 'pillar' : (m.includes('wall') ? 'wall' : null);
+    if (!kind) { say('Build korte !build wall ba !build pillar lekho.'); return; }
+    const now = Date.now();
+    if (building || now - lastBuild < 20000) return;
+    building = true;
+    lastBuild = now;
+    try {
+      const ok = await buildStructure(bot, kind);
+      say(ok ? (kind === 'wall' ? 'Wall baniye dilam!' : 'Pillar baniye dilam!')
+             : 'Build korte parlam na, abar try koro.');
+    } catch (e) {
+      log(name, 'build error:', e.message);
+    } finally {
+      building = false;
+    }
+  });
+}
+
+function aliveBehavior(name) {
+  const role = ROLE_OF[name] || 'citizen';
+  return (bot, say) => async () => {
+    say(`${name} duty te achi.`);
+    if (name === 'Rasel') startSetupSequence(bot, say);
+    if (role === 'police') startPoliceDuty(bot, say, name);
+    if (role === 'builder') startBuilderDuty(bot, say, name);
+    while (bot.entity) {
+      await sleep(10000 + Math.random() * 10000);
+      if (!bot.entity) break;
+      try {
+        const players = Object.values(bot.players)
+          .filter((p) => p && p.entity && !ALL_SET.has(p.username));
+        if (players.length && Math.random() < 0.45) {
+          const p = players[Math.floor(Math.random() * players.length)];
+          await bot.lookAt(p.entity.position.offset(0, 1.6, 0)).catch(() => {});
+          await sleep(1500);
+        }
+        if (!bot.entity) break;
+        const anchor = bot.entity.position;
+        const t = anchor.offset((Math.random() - 0.5) * 6, 0, (Math.random() - 0.5) * 6);
+        await walkToward(bot, t, { maxMs: 2200, stopDist: 0.8 });
+      } catch (e) { /* next cycle */ }
+    }
+  };
+}
+
 // ---------------- Launch ----------------
 log('Starting keeper bots at', `${HOST}:${PORT}`, 'version', VERSION, DIRECT ? '(direct)' : '(via ViaProxy)', 'bots:', BOT_NAMES.join(','));
 const BEHAVIORS = {
   Nabil: () => guideBehavior,
   Rasel: () => policeBehavior('Rasel', true),
-  Imran: () => policeBehavior('Imran', false),
-  Sabbir: () => policeBehavior('Sabbir', false),
+  Karim: () => policeBehavior('Karim', false),
+  Imran: () => citizenBehavior('Imran', 1),
+  Sabbir: () => citizenBehavior('Sabbir', 2),
   Rahim: () => citizenBehavior('Rahim', 0),
-  Karim: () => citizenBehavior('Karim', 5),
 };
 const keepers = [];
 BOT_NAMES.forEach((name, i) => {
-  const behavior = LIGHT ? idleBehavior(name) : BEHAVIORS[name]();
+  const behavior = LIGHT ? aliveBehavior(name) : BEHAVIORS[name]();
   if (i === 0) keepers.push(createKeeper(name, behavior));
   else setTimeout(() => keepers.push(createKeeper(name, behavior)), i * 12000);
 });
