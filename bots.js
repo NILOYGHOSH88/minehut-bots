@@ -1125,6 +1125,45 @@ function buildCellsFor(kind) {
     }
     for (let u = -1; u <= 1; u++) for (let v = 7; v <= 9; v++) add(u, v, 2, 'glass'); // cage roof
     add(-3, 2, 0, 'torch'); add(3, 6, 0, 'torch'); // spawn-proofing lights
+  } else if (kind === 'mobgrinder') {
+    // Dark-room mob grinder (v1 structure): sealed 5x5 stone box, 3 high,
+    // no windows - mobs spawn inside in the dark; door gap on the front.
+    for (let h = 0; h <= 2; h++) {
+      for (let u = -2; u <= 2; u++) for (let v = 0; v <= 4; v++) {
+        const edge = (u === -2 || u === 2 || v === 0 || v === 4);
+        if (!edge) continue;
+        if (h <= 1 && v === 0 && u === 0) continue; // door gap
+        add(u, v, h, 'stone_bricks');
+      }
+    }
+    for (let u = -2; u <= 2; u++) for (let v = 0; v <= 4; v++) add(u, v, 3, 'stone_bricks'); // roof
+    add(-1, 2, 0, 'chest'); add(1, 2, 0, 'hopper'); // collection corner (front interior)
+  } else if (kind === 'cropfarm') {
+    // Water-based crop plot (v1): fenced 7x5 dirt plot, a water channel
+    // row through the middle, composter + barrel + a lit lamp post.
+    for (let u = -3; u <= 3; u++) for (let v = 0; v <= 4; v++) {
+      const edge = (u === -3 || u === 3 || v === 0 || v === 4);
+      if (edge && !(v === 0 && u === 0)) add(u, v, 0, 'oak_fence'); // gate gap at front centre
+      else if (!edge) add(u, v, 0, 'dirt');
+    }
+    for (let u = -2; u <= 2; u++) add(u, 2, 0, 'water'); // irrigation channel (may fail to place; counted honestly)
+    add(-3, 4, 1, 'composter'); add(3, 4, 1, 'barrel');
+    add(0, 0, 1, 'lantern');
+  } else if (kind === 'quarters') {
+    // Barracks quarters for police/builder: 6x4 stone house, 4 beds,
+    // chest, crafting table, lever-lit lamp.
+    for (let h = 0; h <= 1; h++) {
+      for (let u = -2; u <= 3; u++) for (let v = 0; v <= 3; v++) {
+        const edge = (u === -2 || u === 3 || v === 0 || v === 3);
+        if (!edge) continue;
+        if (h <= 1 && v === 0 && u === 0) continue; // door gap
+        add(u, v, h, 'stone_bricks');
+      }
+    }
+    for (let u = -2; u <= 3; u++) for (let v = 0; v <= 3; v++) add(u, v, 2, 'oak_planks'); // roof
+    add(-1, 1, 0, 'white_bed'); add(0, 1, 0, 'white_bed'); add(1, 1, 0, 'white_bed'); add(2, 1, 0, 'white_bed');
+    add(-1, 2, 0, 'chest'); add(2, 2, 0, 'crafting_table');
+    add(0, 2, 1, 'redstone_lamp'); add(1, 2, 1, 'lever');
   } else if (kind === 'goldfarm') {
     // Double nether-portal zombified-piglin farm (v1): stone platform,
     // two obsidian frames, hopper/chest collection at the base.
@@ -1173,6 +1212,7 @@ async function buildStructure(bot, kind, say) {
   bot.__busyBuild = true;
   try {
     if (kind === 'bunker') return await buildBunkerViaCommands(bot, say);
+    if (kind === 'goldfarm') return await buildGoldfarmViaCommands(bot, say);
     const result = await buildStructureInner(bot, kind, say);
     if (result && result.cells && result.cells.length) {
       let present = 0;
@@ -1504,6 +1544,9 @@ function startBuilderDuty(bot, say, name) {
     if (!m.includes('!build')) return;
     let kind = null;
     if (m.includes('goldfarm')) kind = 'goldfarm';
+    else if (m.includes('grinder') || m.includes('mob')) kind = 'mobgrinder';
+    else if (m.includes('crop')) kind = 'cropfarm';
+    else if (m.includes('quarter') || m.includes('barrack')) kind = 'quarters';
     else if (m.includes('bunker')) kind = 'bunker';
     else if (m.includes('ironfarm')) kind = 'ironfarm'; // before 'farm': "ironfarm" contains "farm"
     else if (m.includes('machine')) kind = 'machine';
@@ -1514,7 +1557,7 @@ function startBuilderDuty(bot, say, name) {
     else if (m.includes('tower')) kind = 'tower';
     else if (m.includes('pillar')) kind = 'pillar';
     else if (m.includes('wall')) kind = 'wall';
-    if (!kind) { say('Build korte lekho: !build farm / !build factory / !build machine / !build house / !build tower / !build lamp / !build wall / !build pillar / !build ironfarm / !build bunker / !build goldfarm'); return; }
+    if (!kind) { say('Build korte lekho: !build farm / !build factory / !build machine / !build house / !build tower / !build lamp / !build wall / !build pillar / !build ironfarm / !build bunker / !build goldfarm / !build mobgrinder / !build cropfarm / !build quarters'); return; }
     const now = Date.now();
     if (building || now - lastBuild < 20000) { say('Ekta build cholche, ektu wait koro.'); return; }
     building = true;
@@ -1662,6 +1705,63 @@ async function buildBunkerViaCommands(bot, say) {
     return ok >= 4;
   } catch (e) {
     log('Imran', 'bunker build error:', e.message);
+    return false;
+  }
+}
+
+// Gold farm via OP commands at fixed coordinates east of the bunker:
+// solid stone platform (top y=64), two obsidian portal frames (interior
+// 2x3) facing north at z=-42 and z=-38, portals lit by /fill, hopper +
+// chest collection set into the platform face.
+async function buildGoldfarmViaCommands(bot, say) {
+  const raselSay = BOT_CHAT.Rasel;
+  if (!raselSay) { log('Imran', 'goldfarm skipped: Rasel not online'); return false; }
+  const cmds = [
+    '/fill 96 60 -44 102 64 -36 stone_bricks',
+    // frame 1 (centre x=98, z=-42)
+    '/fill 97 65 -42 100 65 -42 obsidian',
+    '/fill 97 66 -42 97 68 -42 obsidian',
+    '/fill 100 66 -42 100 68 -42 obsidian',
+    '/fill 97 69 -42 100 69 -42 obsidian',
+    '/fill 98 66 -42 99 68 -42 nether_portal',
+    // frame 2 (centre x=98, z=-38)
+    '/fill 97 65 -38 100 65 -38 obsidian',
+    '/fill 97 66 -38 97 68 -38 obsidian',
+    '/fill 100 66 -38 100 68 -38 obsidian',
+    '/fill 97 69 -38 100 69 -38 obsidian',
+    '/fill 98 66 -38 99 68 -38 nether_portal',
+    // collection at the platform base
+    '/setblock 98 64 -35 hopper',
+    '/setblock 99 64 -35 chest',
+    '/setblock 98 65 -35 torch',
+  ];
+  try {
+    for (const cmd of cmds) { raselSay(cmd); await sleep(1200); }
+    log('Imran', 'goldfarm commands sent:', cmds.length);
+    if (say) say('Gold farm toiri hochche - double portal!');
+    raselSay('/tp Imran 98 66 -40');
+    await sleep(3500);
+    const checks = [
+      [98, 64, -40, 'stone_bricks'],
+      [97, 65, -42, 'obsidian'],
+      [98, 67, -42, 'nether_portal'],
+      [98, 67, -38, 'nether_portal'],
+      [100, 69, -38, 'obsidian'],
+      [99, 64, -35, 'chest'],
+    ];
+    let ok = 0;
+    for (const [x, y, z, want] of checks) {
+      try {
+        const b = bot.blockAt(new Vec3(x, y, z));
+        if (b && b.name === want) ok++;
+        else log('Imran', 'goldfarm check miss at', posKey(x, y, z), '- want', want, 'got', b ? b.name : 'null');
+      } catch (e) { /* counted as miss */ }
+    }
+    log('Imran', 'build goldfarm verified:', ok, 'of', checks.length, 'sample checks');
+    log('Imran', 'build goldfarm site: x 96 .. 102 | y 60 .. 69 | z -44 .. -35 | portals at z -42 and z -38');
+    return ok >= 4;
+  } catch (e) {
+    log('Imran', 'goldfarm build error:', e.message);
     return false;
   }
 }
