@@ -13,6 +13,7 @@
 // If AuthMe is active on the server, each bot registers/logs in with the
 // bot-only password from the BOT_PASSWORD environment variable (set in the
 // Render dashboard). The password is never hard-coded or committed.
+try { require('dotenv').config(); } catch (e) { /* dotenv is optional: used for local PC runs with a .env file; Render uses real env vars */ }
 const mineflayer = require('mineflayer');
 const { pathfinder, Movements, goals } = require('mineflayer-pathfinder');
 
@@ -94,7 +95,7 @@ const RULES = [
 // Generic bot wrapper: connection, chat queue (450ms), AuthMe handling,
 // reconnect with backoff. Behavior is attached by the role functions.
 function createKeeper(name, onSpawn) {
-  let backoff = 15000;
+  let backoff = 60000;
   let reconnectTimer = null;
   let stopped = false;
 
@@ -110,7 +111,7 @@ function createKeeper(name, onSpawn) {
     // --- spawn watchdog: if no spawn within 30 s, force a fresh retry ---
     const spawnTimer = setTimeout(() => {
       log(name, 'spawn timeout (30 s), forcing reconnect');
-      backoff = 15000;
+      backoff = 60000;
       try { bot.end(); } catch (e) { /* already closed */ }
     }, 30000);
 
@@ -145,7 +146,7 @@ function createKeeper(name, onSpawn) {
 
     bot.once('spawn', () => {
       clearTimeout(spawnTimer);
-      backoff = 15000; // reset on success
+      backoff = 60000; // reset on success
       log(name, 'SPAWN OK at', bot.entity.position.toString());
       try {
         const started = onSpawn(bot, say);
