@@ -76,7 +76,7 @@ cp -f viaproxy.yml "$PROXY_DIR/viaproxy.yml"
 echo "[start] launching ViaProxy (target bosscitybd.minehut.gg:25565, version 26.3)..."
 (
   cd "$PROXY_DIR"
-  exec "$JAVA_BIN" -Xmx320M -jar ViaProxy.jar cli --bind-address 127.0.0.1:25568 --target-address bosscitybd.minehut.gg:25565 --target-version 26.3 --proxy-online-mode false --auth-method NONE --connect-timeout 30000
+  exec "$JAVA_BIN" -Xmx320M -jar ViaProxy.jar cli --bind-address 127.0.0.1:25568 --target-address ${TARGET_ADDRESS:-bosscitybd.aternos.me:16330} --target-version ${TARGET_VERSION:-26.3}
 ) > "$PROXY_DIR/viaproxy.log" 2>&1 &
 PIDS+=($!)
 echo "[start] ViaProxy log: vendor/viaproxy/viaproxy.log"
