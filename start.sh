@@ -32,6 +32,12 @@ echo "[start] starting health server on PORT=${PORT:-10000}"
 node health.js &
 PIDS+=($!)
 
+# --- Direct mode: skip Java/ViaProxy entirely (1-bot connection tests) --------
+if [ "${BOT_DIRECT:-0}" = "1" ]; then
+  echo "[start] BOT_DIRECT=1 — skipping ViaProxy; bots connect directly to ${SERVER_HOST:-bosscitybd.aternos.me}:${SERVER_PORT:-16330}"
+  exec node bots.js
+fi
+
 # --- Java runtime (Temurin JRE 21) -------------------------------------------
 JAVA_BIN=""
 if command -v java >/dev/null 2>&1; then
@@ -73,10 +79,12 @@ echo "[start] ViaProxy jar: $(du -h "$JAR" | cut -f1)"
 cp -f viaproxy.yml "$PROXY_DIR/viaproxy.yml"
 
 # --- Start ViaProxy ------------------------------------------------------------
-echo "[start] launching ViaProxy (target bosscitybd.minehut.gg:25565, version 26.3)..."
+TARGET_ADDRESS="${TARGET_ADDRESS:-bosscitybd.aternos.me:16330}"
+TARGET_VERSION="${TARGET_VERSION:-26.3}"
+echo "[start] launching ViaProxy (target ${TARGET_ADDRESS}, version ${TARGET_VERSION})..."
 (
   cd "$PROXY_DIR"
-  exec "$JAVA_BIN" -Xmx320M -jar ViaProxy.jar cli --bind-address 127.0.0.1:25568 --target-address ${TARGET_ADDRESS:-bosscitybd.aternos.me:16330} --target-version ${TARGET_VERSION:-26.3}
+  exec "$JAVA_BIN" -Xmx320M -jar ViaProxy.jar cli --bind-address 127.0.0.1:25568 --target-address "${TARGET_ADDRESS}" --target-version "${TARGET_VERSION}" --proxy-online-mode false --auth-method NONE --connect-timeout 30000
 ) > "$PROXY_DIR/viaproxy.log" 2>&1 &
 PIDS+=($!)
 echo "[start] ViaProxy log: vendor/viaproxy/viaproxy.log"

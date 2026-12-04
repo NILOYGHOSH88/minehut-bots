@@ -18,8 +18,17 @@ const { pathfinder, Movements, goals } = require('mineflayer-pathfinder');
 
 const PROXY_HOST = process.env.VIAPROXY_HOST || '127.0.0.1';
 const PROXY_PORT = parseInt(process.env.VIAPROXY_PORT || '25568', 10);
-const VERSION = '1.21.11';
-const BOT_NAMES = ['Nabil', 'Rasel', 'Imran', 'Sabbir', 'Rahim', 'Karim'];
+const DIRECT = process.env.BOT_DIRECT === '1';
+const SERVER_HOST = process.env.SERVER_HOST || 'bosscitybd.aternos.me';
+const SERVER_PORT = parseInt(process.env.SERVER_PORT || '16330', 10);
+const HOST = DIRECT ? SERVER_HOST : PROXY_HOST;
+const PORT = DIRECT ? SERVER_PORT : PROXY_PORT;
+const VERSION = process.env.BOT_VERSION || (DIRECT ? '1.21.1' : '1.21.11');
+const LIGHT = process.env.BOT_LIGHT === '1';
+const ALL_BOT_NAMES = ['Nabil', 'Rasel', 'Imran', 'Sabbir', 'Rahim', 'Karim'];
+const BOT_NAMES = process.env.BOT_ONLY
+  ? process.env.BOT_ONLY.split(',').map((s) => s.trim()).filter((n) => ALL_BOT_NAMES.includes(n))
+  : ALL_BOT_NAMES;
 const PM_NAMES = new Set(['DON_GAMER', 'ADMIN_NILOY']);
 const BOT_SET = new Set(BOT_NAMES);
 
@@ -91,11 +100,12 @@ function createKeeper(name, onSpawn) {
 
   function start() {
     if (stopped) return;
+    log(name, 'connecting to', `${HOST}:${PORT}`, 'version', VERSION, DIRECT ? '(direct)' : '(via ViaProxy)');
     const bot = mineflayer.createBot({
-      host: PROXY_HOST, port: PROXY_PORT, username: name,
+      host: HOST, port: PORT, username: name,
       auth: 'offline', version: VERSION,
     });
-    bot.loadPlugin(pathfinder);
+    if (!LIGHT) bot.loadPlugin(pathfinder);
 
     // --- chat queue, drained every 450ms ---
     const queue = [];
@@ -131,6 +141,7 @@ function createKeeper(name, onSpawn) {
       log(name, 'SPAWN OK at', bot.entity.position.toString());
       onSpawn(bot, say).catch((e) => log(name, 'behavior error:', e.message));
     });
+    bot.on('login', () => log(name, 'LOGIN OK'));
     bot.on('kicked', (r) => log(name, 'kicked:', String(r).slice(0, 300)));
     bot.on('error', (e) => log(name, 'error:', e.message));
     bot.on('end', (reason) => {
@@ -358,15 +369,34 @@ function citizenBehavior(name, offset) {
   };
 }
 
+// ---------------- Light idle behavior (test mode: no pathfinder) ----------------
+function idleBehavior(name) {
+  return (bot, say) => async () => {
+    say(`${name} duty te achi.`);
+    while (bot.entity) {
+      const t = bot.entity.position.offset((Math.random() - 0.5) * 10, 1.6, (Math.random() - 0.5) * 10);
+      bot.lookAt(t).catch(() => {});
+      await sleep(5000 + Math.random() * 5000);
+    }
+  };
+}
+
 // ---------------- Launch ----------------
-log('Starting Minehut keeper bots via ViaProxy at', `${PROXY_HOST}:${PROXY_PORT}`);
+log('Starting keeper bots at', `${HOST}:${PORT}`, 'version', VERSION, DIRECT ? '(direct)' : '(via ViaProxy)', 'bots:', BOT_NAMES.join(','));
+const BEHAVIORS = {
+  Nabil: () => guideBehavior,
+  Rasel: () => policeBehavior('Rasel', true),
+  Imran: () => policeBehavior('Imran', false),
+  Sabbir: () => policeBehavior('Sabbir', false),
+  Rahim: () => citizenBehavior('Rahim', 0),
+  Karim: () => citizenBehavior('Karim', 5),
+};
 const keepers = [];
-keepers.push(createKeeper('Nabil', guideBehavior));
-setTimeout(() => keepers.push(createKeeper('Rasel', policeBehavior('Rasel', true))), 4000);
-setTimeout(() => keepers.push(createKeeper('Imran', policeBehavior('Imran', false))), 8000);
-setTimeout(() => keepers.push(createKeeper('Sabbir', policeBehavior('Sabbir', false))), 12000);
-setTimeout(() => keepers.push(createKeeper('Rahim', citizenBehavior('Rahim', 0))), 16000);
-setTimeout(() => keepers.push(createKeeper('Karim', citizenBehavior('Karim', 5))), 20000);
+BOT_NAMES.forEach((name, i) => {
+  const behavior = LIGHT ? idleBehavior(name) : BEHAVIORS[name]();
+  if (i === 0) keepers.push(createKeeper(name, behavior));
+  else setTimeout(() => keepers.push(createKeeper(name, behavior)), i * 4000);
+});
 
 process.on('SIGTERM', () => { log('SIGTERM received, exiting'); process.exit(0); });
 process.on('SIGINT', () => { log('SIGINT received, exiting'); process.exit(0); });
