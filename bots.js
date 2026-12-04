@@ -210,6 +210,11 @@ async function runRepairCycle(bot, say, name, manual) {
   try {
     const batch = Array.from(REPAIR_QUEUE.values()).slice(0, 5);
     for (const job of batch) {
+      try {
+        if (Vec3 && bot.entity.position.distanceTo(new Vec3(job.x, job.y, job.z)) > 4) {
+          await walkToward(bot, { x: job.x, z: job.z }, { maxMs: 3000, stopDist: 2.6 });
+        }
+      } catch (e) { /* walk is best-effort */ }
       const ok = await placeBlockAt(bot, job.x, job.y, job.z, job.name);
       const key = posKey(job.x, job.y, job.z);
       if (ok) { REPAIR_QUEUE.delete(key); fixed++; }
@@ -236,7 +241,7 @@ function startRepairDuty(bot, say, name) {
   bot.on('chat', async (username, message) => {
     try {
       if (!username || ALL_SET.has(username)) return;
-      if (String(message).trim().toLowerCase() !== '!repair') return;
+      if (!String(message).toLowerCase().includes('!repair')) return;
       // Imran reports; Rasel stays silent when Imran is also online.
       if (name === 'Rasel' && BOT_NAMES.includes('Imran')) return;
       const fixed = await runRepairCycle(bot, say, name, true);
@@ -430,6 +435,7 @@ function createKeeper(name, onSpawn) {
         const raw = String(message || '').trim();
         if (!raw) return;
         const lower = raw.toLowerCase();
+        if (lower.includes('!build') || lower.includes('!repair') || lower.includes('!setup')) return; // commands are not conversation
         const namedBot = ALL_BOT_NAMES.find((n) => lower.includes(n.toLowerCase()));
         const aiCmd = lower.startsWith('!ai');
         if (namedBot && namedBot !== name) return; // another bot was addressed
@@ -881,6 +887,12 @@ async function buildStructure(bot, kind, say) {
     log('Imran', 'build skipped: not in creative mode');
     return false;
   }
+  bot.__busyBuild = true;
+  try { return await buildStructureInner(bot, kind, say); }
+  finally { bot.__busyBuild = false; }
+}
+
+async function buildStructureInner(bot, kind, say) {
   const plan = buildCellsFor(kind);
   if (!plan.length) return false;
   const yaw = bot.entity.yaw;
@@ -903,23 +915,117 @@ async function buildStructure(bot, kind, say) {
       if (b && b.boundingBox === 'block') { groundY = y; break; }
     }
     if (groundY === null) continue;
-    resolved.push({ x: wx, y: groundY + 1 + c.h, z: wz, block: c.block, h: c.h });
+    resolved.push({ x: wx, y: groundY + 1 + c.h, z: wz, block: c.block, h: c.h, v: c.v });
   }
-  resolved.sort((a, b) => a.h - b.h);
-  let placed = 0;
+  // Place row by row (local v = depth row): walk close to each row first,
+  // because the server rejects placements beyond reach (~5 blocks).
+  const rows = new Map();
   for (const cell of resolved) {
+    if (!rows.has(cell.v)) rows.set(cell.v, []);
+    rows.get(cell.v).push(cell);
+  }
+  let placed = 0;
+  for (const v of Array.from(rows.keys()).sort((a, b) => a - b)) {
+    const rowCells = rows.get(v).sort((a, b) => a.h - b.h);
     try {
-      const ok = await placeBlockAt(bot, cell.x, cell.y, cell.z, cell.block);
-      if (ok) {
-        placed++;
-        rememberBuilt(cell.x, cell.y, cell.z, cell.block);
-        if (say && placed % 25 === 0) say('Build cholche... ' + placed + ' block bosano hoyeche.');
-      }
-    } catch (e) { /* skip this cell, keep building */ }
-    await sleep(200);
+      const cx = rowCells.reduce((a, c) => a + c.x, 0) / rowCells.length;
+      const cz = rowCells.reduce((a, c) => a + c.z, 0) / rowCells.length;
+      await walkToward(bot, { x: cx - fx * 2, z: cz - fz * 2 }, { maxMs: 2600, stopDist: 0.8 });
+    } catch (e) { /* walk is best-effort */ }
+    for (const cell of rowCells) {
+      try {
+        const ok = await placeBlockAt(bot, cell.x, cell.y, cell.z, cell.block);
+        if (ok) {
+          placed++;
+          rememberBuilt(cell.x, cell.y, cell.z, cell.block);
+          if (say && placed % 25 === 0) say('Build cholche... ' + placed + ' block bosano hoyeche.');
+        }
+      } catch (e) { /* skip this cell, keep building */ }
+      await sleep(200);
+    }
   }
   log('Imran', 'build', kind, 'placed', placed, 'of', resolved.length, 'blocks');
   return placed > 0;
+}
+
+// One-time mission self-test, ONLY when BOT_SELFTEST=1 is set in the env.
+// Imran builds a farm and a factory for real, then digs out one of his own
+// built blocks and waits for the auto-repair system to put it back. Every
+// step writes a SELFTEST log line as proof. The env var is removed after
+// the test, so normal restarts never re-run it.
+function startSelfTest(bot, say, name) {
+  if (process.env.BOT_SELFTEST !== '1') return;
+  if (name !== 'Imran') return;
+  (async () => {
+    await sleep(80000); // let Rasel's setup sequence apply creative first
+    if (!bot.entity) return;
+    if (!bot.game || bot.game.gameMode !== 'creative') {
+      log(name, 'SELFTEST SKIP: Imran not in creative mode - build/repair test cannot run');
+      say('Self-test: creative mode paini, build test holo na.');
+      return;
+    }
+    let farmOk = false;
+    let factoryOk = false;
+    let repairResult = 'not run';
+    try {
+      say('Mission self-test shuru: age farm banachhi.');
+      farmOk = await buildStructure(bot, 'farm', say);
+      log(name, 'SELFTEST build farm ok:', farmOk);
+      await bot.look(bot.entity.yaw + Math.PI / 2, 0).catch(() => {});
+      await sleep(800);
+      say('Ebar factory banachhi.');
+      factoryOk = await buildStructure(bot, 'factory', say);
+      log(name, 'SELFTEST build factory ok:', factoryOk);
+    } catch (e) {
+      log(name, 'SELFTEST build error:', e.message);
+    }
+    // Break one of Imran's own built blocks, then watch auto-repair.
+    try {
+      let bestKey = null;
+      let bestDist = 7;
+      for (const key of BUILT_BLOCKS.keys()) {
+        const [bx, by, bz] = key.split(',').map(Number);
+        const d = bot.entity.position.distanceTo(new Vec3(bx, by, bz));
+        if (d < bestDist) { bestDist = d; bestKey = key; }
+      }
+      if (!bestKey) {
+        repairResult = 'SKIP - no built block within reach';
+        log(name, 'SELFTEST repair', repairResult);
+      } else {
+        const [bx, by, bz] = bestKey.split(',').map(Number);
+        await walkToward(bot, { x: bx, z: bz }, { maxMs: 3000, stopDist: 2.4 });
+        const blk = bot.blockAt(new Vec3(bx, by, bz));
+        if (!blk || blk.name === 'air') {
+          repairResult = 'SKIP - target block already air';
+          log(name, 'SELFTEST repair', repairResult);
+        } else {
+          const targetName = blk.name;
+          await Promise.race([
+            bot.dig(blk),
+            sleep(9000).then(() => { throw new Error('dig timeout'); }),
+          ]);
+          log(name, 'SELFTEST broke built block', targetName, 'at', bestKey);
+          say('Self-test: ekta block venge dilam, auto-repair er opekkha...');
+          const t0 = Date.now();
+          repairResult = 'FAIL - not restored in 90 s';
+          while (Date.now() - t0 < 90000) {
+            await sleep(5000);
+            const cur = bot.blockAt(new Vec3(bx, by, bz));
+            if (cur && cur.name !== 'air') {
+              repairResult = 'PASS - restored as ' + cur.name + ' after ' + Math.round((Date.now() - t0) / 1000) + 's';
+              break;
+            }
+          }
+          log(name, 'SELFTEST repair', repairResult);
+        }
+      }
+    } catch (e) {
+      repairResult = 'ERROR - ' + e.message;
+      log(name, 'SELFTEST repair', repairResult);
+    }
+    log(name, 'SELFTEST DONE farm:', farmOk, 'factory:', factoryOk, 'repair:', repairResult);
+    say('Self-test shesh. Result log e ache.');
+  })();
 }
 
 function startBuilderDuty(bot, say, name) {
@@ -928,7 +1034,7 @@ function startBuilderDuty(bot, say, name) {
   bot.on('chat', async (username, message) => {
     if (!username || ALL_SET.has(username)) return;
     const m = String(message).trim().toLowerCase();
-    if (!m.startsWith('!build')) return;
+    if (!m.includes('!build')) return;
     let kind = null;
     if (m.includes('factory') || m.includes('workshop')) kind = 'factory';
     else if (m.includes('farm')) kind = 'farm';
@@ -958,7 +1064,7 @@ function aliveBehavior(name) {
     say(`${name} duty te achi.`);
     if (name === 'Rasel') startSetupSequence(bot, say);
     if (role === 'police') startPoliceDuty(bot, say, name);
-    if (role === 'builder') startBuilderDuty(bot, say, name);
+    if (role === 'builder') { startBuilderDuty(bot, say, name); startSelfTest(bot, say, name); }
     if (name === 'Imran' || name === 'Rasel') startRepairDuty(bot, say, name);
     else watchForGrief(bot, name); // every bot reports city damage
     const patrolOffsets = [[14, 0], [0, 14], [-14, 0], [0, -14], [10, 10], [-10, -10], [18, -6], [-6, 18]];
@@ -967,6 +1073,7 @@ function aliveBehavior(name) {
     while (bot.entity) {
       await sleep(10000 + Math.random() * 8000);
       if (!bot.entity) break;
+      if (bot.__busyBuild) continue; // do not wander off mid-build
       try {
         // Glance at a nearby player now and then.
         const players = Object.values(bot.players)
