@@ -112,6 +112,7 @@ const CITY_ANCHOR = { x: -66, y: 66, z: -40 }; // world spawn set by owner
 const CITY_PROTECT_RADIUS = 30;
 const REPAIR_SUPPRESS = new Map(); // posKey -> timestamp; cleanup digs land here so repair never undoes cleanup
 const REMOVE_QUEUE = new Map(); // posKey -> {x,y,z,name,by} stray blocks police want Imran to remove
+const REMOVE_BLACKLIST = new Set(); // posKeys that resisted removal - treated as real structures, never touched again this run
 const BUILT_BLOCKS = new Map(); // "x,y,z" -> block name (bot-built only)
 const REPAIR_QUEUE = new Map(); // "x,y,z" -> {x,y,z,name,tries}
 let repairBusy = false;
@@ -224,7 +225,10 @@ async function runRepairCycle(bot, say, name, manual) {
       if (ok) { REPAIR_QUEUE.delete(key); fixed++; }
       else {
         job.tries++;
-        if (job.tries >= 3) REPAIR_QUEUE.delete(key);
+        if (job.tries >= 3) {
+          REPAIR_QUEUE.delete(key);
+          log(name, 'repair dropped after 3 tries at', key, '- could not place', job.name, '(reach or mode)');
+        }
       }
       await sleep(200);
     }
@@ -261,11 +265,15 @@ async function runRemoveCycle(bot, say, name) {
           bot.dig(blk),
           sleep(7000).then(() => { throw new Error('dig timeout'); }),
         ]);
+        await sleep(1200); // let the server confirm the dig before judging
         const after = bot.blockAt(new Vec3(job.x, job.y, job.z));
         if (after && after.name === 'air') {
           removed++;
           bySet.add(job.by);
           log(name, 'removed stray', job.name, 'at', key, '(dispatch by', job.by + ')');
+        } else {
+          REMOVE_BLACKLIST.add(key);
+          log(name, 'remove did NOT stick at', key, '- blacklisted as likely real structure / unreachable, will not touch again');
         }
         REMOVE_QUEUE.delete(key);
       } catch (e) { REMOVE_QUEUE.delete(key); }
@@ -305,6 +313,17 @@ function startRepairDuty(bot, say, name) {
   })();
 }
 
+const NIGHT_LINES = [
+  'Raat hoye geche, shohor ta ekhon shanto.',
+  'Raat e patrol cholche, amra nirapod.',
+  'Tara gula aj khub sundor dekha jacche.',
+];
+const ALERT_LINES = [
+  'Sabdhan! Kachhe shotru mob ache!',
+  'Police! Ekhane zombie dekha jacche!',
+  'Nirapod jaygay sore jao, police asche!',
+  'Voy nei, Rasel ar Karim patrol e ache!',
+];
 const LINES = [
   'Boss City ta kintu darun hoyeche!',
   'Keu market e jaccho naki?',
@@ -335,7 +354,7 @@ const RULES = [
 // Config: LLM_API_KEY (required), LLM_MODEL, LLM_API_URL — all env vars.
 // Default endpoint is Google Gemini's OpenAI-compatible API (free tier).
 const LLM_API_KEY = process.env.LLM_API_KEY || '';
-const LLM_MODEL = process.env.LLM_MODEL || 'gemini-2.0-flash';
+const LLM_MODEL = process.env.LLM_MODEL || 'gemini-2.5-flash';
 const LLM_API_URL = process.env.LLM_API_URL || 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
 const LLM_COOLDOWN_MS = 12000;
 const LLM_TIMEOUT_MS = 7000;
@@ -347,8 +366,8 @@ if (!LLM_API_KEY) {
 // patrol/security (police), Imran is the builder, Sabbir + Rahim + Nabil are
 // citizens. Replies: same language as the player, max 2 short sentences.
 const PERSONAS = {
-  Rasel: { role: 'police', prompt: 'You are Rasel, the head police officer of Boss City, a Minecraft city. You are responsible, calm and protective of the players. Reply in the same language the player used (Bangla, Roman Bangla or English), in at most 2 short sentences. Stay in character; never mention that you are an AI.' },
-  Karim: { role: 'police', prompt: 'You are Karim, a police officer patrolling Boss City, a Minecraft city. You are dutiful and brief. Reply in the same language the player used (Bangla, Roman Bangla or English), in at most 2 short sentences. Stay in character; never mention that you are an AI.' },
+  Rasel: { role: 'police', prompt: 'You are Rasel, the police commander and tactical lead of Boss City, a Minecraft city. You speak in a commanding, fast, action-oriented style (short tactical lines like a field commander), and you are protective of the players. Reply in the same language the player used (Bangla, Roman Bangla or English), in at most 2 short sentences. Stay in character; never mention that you are an AI.' },
+  Karim: { role: 'police', prompt: 'You are Karim, a brave rapid-response police unit patrolling Boss City, a Minecraft city. You are dutiful, alert and brief, always combat-ready. Reply in the same language the player used (Bangla, Roman Bangla or English), in at most 2 short sentences. Stay in character; never mention that you are an AI.' },
   Imran: { role: 'builder', prompt: 'You are Imran, the builder of Boss City, a Minecraft city. You love building houses, shops and towers from blocks, and you talk happily about construction. Reply in the same language the player used (Bangla, Roman Bangla or English), in at most 2 short sentences. Stay in character; never mention that you are an AI.' },
   Sabbir: { role: 'citizen', prompt: 'You are Sabbir, a friendly citizen of Boss City, a Minecraft city. You chat warmly and role-play daily city life. Reply in the same language the player used (Bangla, Roman Bangla or English), in at most 2 short sentences. Stay in character; never mention that you are an AI.' },
   Rahim: { role: 'citizen', prompt: 'You are Rahim, a friendly citizen of Boss City, a Minecraft city. You chat warmly and role-play daily city life. Reply in the same language the player used (Bangla, Roman Bangla or English), in at most 2 short sentences. Stay in character; never mention that you are an AI.' },
@@ -400,7 +419,9 @@ async function askLLM(botName, fromUser, question) {
       }),
     });
     if (!res.ok) {
-      log(botName, 'LLM http', res.status);
+      let body = '';
+      try { body = (await res.text()).replace(/\s+/g, ' ').slice(0, 160); } catch (e) { /* ignore */ }
+      log(botName, 'LLM http', res.status, body);
       return null;
     }
     const data = await res.json();
@@ -496,7 +517,14 @@ function createKeeper(name, onSpawn) {
         question = question.replace(/^[\s,:;-]+/, '').trim().slice(0, 300);
         if (!question) question = raw.slice(0, 300);
         const answer = await askLLM(name, username, question);
-        say(answer || pickFallback(name));
+        if (answer) {
+          say(answer);
+        } else {
+          let fb = pickFallback(name);
+          for (let tries = 0; tries < 3 && fb === bot.__lastFallback; tries++) fb = pickFallback(name);
+          bot.__lastFallback = fb;
+          say(fb);
+        }
       } catch (e) {
         log(name, 'LLM handler error:', e.message);
       } finally {
@@ -504,6 +532,7 @@ function createKeeper(name, onSpawn) {
       }
     });
 
+    bot.__botName = name;
     bot.once('spawn', () => {
       clearTimeout(spawnTimer);
       backoff = 60000; // reset on success
@@ -788,12 +817,29 @@ async function walkToward(bot, target, opts) {
   const maxMs = (opts && opts.maxMs) || 3000;
   const stopDist = (opts && opts.stopDist) || 2.2;
   const started = Date.now();
+  const startPos = bot.entity ? bot.entity.position.clone() : null;
+  let lastGlance = Date.now();
   try {
     while (bot.entity && Date.now() - started < maxMs) {
       const pos = bot.entity.position;
       const d = Math.hypot(target.x - pos.x, target.z - pos.z);
       if (d <= stopDist) break;
-      await bot.lookAt(pos.offset(target.x - pos.x, 1.4, target.z - pos.z)).catch(() => {});
+      // Human touch: every ~1.5-3 s, briefly pause and glance to the side
+      // (at a nearby player if one is around, else a random nearby point).
+      if (Date.now() - lastGlance > 1500 + Math.random() * 1500 && Math.random() < 0.5) {
+        lastGlance = Date.now();
+        bot.setControlState('forward', false);
+        let glance = pos.offset((Math.random() - 0.5) * 14, 1.5, (Math.random() - 0.5) * 14);
+        try {
+          const near = Object.values(bot.players).find((pl) => pl && pl.entity && !ALL_SET.has(pl.username));
+          if (near && Math.random() < 0.6) glance = near.entity.position.offset(0, 1.6, 0);
+        } catch (e) { /* keep random glance */ }
+        await bot.lookAt(glance).catch(() => {});
+        await sleep(300 + Math.random() * 400);
+        if (!bot.entity) break;
+      }
+      const pos2 = bot.entity.position;
+      await bot.lookAt(pos2.offset(target.x - pos2.x, 1.4, target.z - pos2.z)).catch(() => {});
       bot.setControlState('forward', true);
       if (Math.random() < 0.06) bot.setControlState('jump', true);
       await sleep(120);
@@ -801,6 +847,17 @@ async function walkToward(bot, target, opts) {
     }
   } catch (e) { /* entity gone */ } finally {
     clearControls(bot);
+    // Stuck detection: barely moved although the target was far -> log it,
+    // so a stuck bot is visible in the logs instead of silently frozen.
+    try {
+      if (startPos && bot.entity) {
+        const moved = bot.entity.position.distanceTo(startPos);
+        const remain = Math.hypot(target.x - bot.entity.position.x, target.z - bot.entity.position.z);
+        if (moved < 1 && remain > stopDist + 1) {
+          log(bot.__botName || 'bot', 'movement stuck: moved', moved.toFixed(1), 'of', Math.round(remain + moved), 'blocks toward', Math.round(target.x) + ',' + Math.round(target.z));
+        }
+      }
+    } catch (e) { /* logging only */ }
   }
 }
 
@@ -839,8 +896,12 @@ function startSetupSequence(bot, say) {
   })();
 }
 
+const COMBAT_LINES = ['Threat spotted! Engaging!', 'Shotru dhora poreche! Ami dekhchhi!', 'Hostile in my sector - moving in!'];
+const CLEAR_LINES = ['Sector clear.', 'Elaka nirapod. Patrol cholche.', 'Threat neutralized. Sector clear.'];
 function startPoliceDuty(bot, say, name) {
   let coming = false;
+  let inCombat = false;
+  let lastCombatLine = 0;
   // Come when called by name.
   bot.on('chat', (username, message) => {
     if (!username || ALL_SET.has(username) || coming) return;
@@ -865,11 +926,22 @@ function startPoliceDuty(bot, say, name) {
           if (d < best) { best = d; target = e; }
         }
         if (target) {
+          if (!inCombat && Date.now() - lastCombatLine > 45000) {
+            lastCombatLine = Date.now();
+            say(COMBAT_LINES[Math.floor(Math.random() * COMBAT_LINES.length)]);
+          }
+          inCombat = true;
           if (best > 2.4) {
             await walkToward(bot, target.position, { maxMs: 900, stopDist: 2.2 });
           } else {
             await bot.lookAt(target.position.offset(0, (target.height || 1) * 0.7, 0), true).catch(() => {});
             try { bot.attack(target); } catch (e) { /* gone */ }
+          }
+        } else if (inCombat) {
+          inCombat = false;
+          if (Date.now() - lastCombatLine > 45000) {
+            lastCombatLine = Date.now();
+            say(CLEAR_LINES[Math.floor(Math.random() * CLEAR_LINES.length)]);
           }
         }
       } catch (e) { /* next tick */ }
@@ -908,6 +980,34 @@ function buildCellsFor(kind) {
     }
     add(-3, 0, 1, 'oak_fence'); add(3, 0, 1, 'oak_fence');
     add(-3, 4, 1, 'oak_fence'); add(3, 4, 1, 'oak_fence');
+  } else if (kind === 'tower') {
+    for (let h = 0; h < 5; h++) {
+      for (let u = -1; u <= 1; u++) for (let v = 0; v <= 2; v++) {
+        const edge = (u === -1 || u === 1 || v === 0 || v === 2);
+        if (!edge) continue;
+        if (v === 0 && u === 0 && h < 2) continue; // door gap
+        add(u, v, h, 'stone_bricks');
+      }
+    }
+    for (let u = -2; u <= 2; u++) for (let v = -1; v <= 3; v++) add(u, v, 5, 'stone_bricks'); // platform
+    for (let u = -2; u <= 2; u++) for (let v = -1; v <= 3; v++) {
+      const rim = (u === -2 || u === 2 || v === -1 || v === 3);
+      if (rim) add(u, v, 6, 'oak_fence'); // railing
+    }
+    add(0, 1, 6, 'torch'); // beacon light standing on the platform
+  } else if (kind === 'machine') {
+    // Compact industrial machine unit: iron frame, processing line
+    // (furnace / blast furnace / smoker), hopper feed, redstone lamp with
+    // a lever Imran flips on after building, observer + redstone torch.
+    add(-1, 0, 0, 'iron_block'); add(0, 0, 0, 'iron_block'); add(1, 0, 0, 'iron_block');
+    add(-1, 1, 0, 'furnace'); add(0, 1, 0, 'blast_furnace'); add(1, 1, 0, 'smoker');
+    add(-1, 2, 0, 'chest'); add(0, 2, 0, 'crafting_table'); add(1, 2, 0, 'anvil');
+    add(-1, 0, 1, 'iron_block'); add(1, 0, 1, 'iron_block'); add(0, 0, 1, 'redstone_torch');
+    add(-1, 1, 1, 'hopper'); add(0, 1, 1, 'redstone_lamp'); add(1, 1, 1, 'observer');
+    add(0, 2, 1, 'lever'); // on the lamp's front side; activated after the build
+  } else if (kind === 'lamp') {
+    add(0, 0, 0, 'oak_fence'); add(0, 0, 1, 'oak_fence'); add(0, 0, 2, 'oak_fence');
+    add(0, 0, 3, 'redstone_lamp'); add(1, 0, 3, 'lever'); // lever on the lamp's side, Imran flips it on
   } else if (kind === 'factory' || kind === 'workshop') {
     for (let h = 0; h < 3; h++) {
       for (let u = -2; u <= 2; u++) for (let v = 0; v <= 3; v++) {
@@ -923,6 +1023,9 @@ function buildCellsFor(kind) {
     for (let u = -2; u <= 2; u++) for (let v = 0; v <= 3; v++) add(u, v, 3, 'stone_bricks'); // roof
     add(2, 3, 4, 'bricks'); add(2, 3, 5, 'bricks'); // chimney
     add(-1, 1, 0, 'furnace'); add(1, 2, 0, 'crafting_table'); // workshop interior
+    add(-1, 1, 1, 'hopper'); // feed hopper over the furnace
+    add(1, 1, 0, 'piston'); // press unit
+    add(-1, 1, 2, 'redstone_lamp'); add(1, 2, 2, 'redstone_lamp'); // ceiling lamps
   }
   return cells.slice(0, 90);
 }
@@ -934,8 +1037,24 @@ async function buildStructure(bot, kind, say) {
     return false;
   }
   bot.__busyBuild = true;
-  try { return await buildStructureInner(bot, kind, say); }
-  finally { bot.__busyBuild = false; }
+  try {
+    const result = await buildStructureInner(bot, kind, say);
+    if (result && result.cells && result.cells.length) {
+      let present = 0;
+      for (const c of result.cells) {
+        try {
+          const b = bot.blockAt(new Vec3(c.x, c.y, c.z));
+          if (b && b.name === c.block) present++;
+        } catch (e) { /* count as missing */ }
+      }
+      log('Imran', 'build', kind, 'verified:', present, 'of', result.cells.length, 'blocks present in world');
+      if (present < result.cells.length * 0.6) {
+        log('Imran', 'build', kind, 'LOW completion - likely reach/mode problem, not silently ok');
+      }
+      return present > 0;
+    }
+    return !!result;
+  } finally { bot.__busyBuild = false; }
 }
 
 async function buildStructureInner(bot, kind, say) {
@@ -1009,8 +1128,19 @@ async function buildStructureInner(bot, kind, say) {
       await sleep(200);
     }
   }
+  // Switch on any lever this build placed (lights the redstone lamps).
+  for (const cell of resolved.filter((c) => c.block === 'lever')) {
+    try {
+      await walkToward(bot, { x: cell.x, z: cell.z }, { maxMs: 2200, stopDist: 2.2 });
+      const lb = bot.blockAt(new Vec3(cell.x, cell.y, cell.z));
+      if (lb && lb.name === 'lever') {
+        await bot.activateBlock(lb);
+        log('Imran', 'activated lever at', posKey(cell.x, cell.y, cell.z), '- lamp on');
+      }
+    } catch (e) { log('Imran', 'lever activation failed:', e.message); }
+  }
   log('Imran', 'build', kind, 'placed', placed, 'of', resolved.length, 'blocks');
-  return placed > 0;
+  return { placed, cells: resolved };
 }
 
 const TEST_MATERIALS = new Set(['stone_bricks', 'oak_planks', 'pumpkin', 'melon',
@@ -1048,10 +1178,11 @@ function startPatrolScan(bot, say, name) {
             for (let z = cz - 12; z <= cz + 12 && strayFound === 0; z++) {
               const below = bot.blockAt(new Vec3(x, CITY_ANCHOR.y, z));
               if (below && TEST_MATERIALS.has(below.name)) continue;
-              for (let y = CITY_ANCHOR.y + 1; y <= CITY_ANCHOR.y + 12; y++) {
+              for (let y = CITY_ANCHOR.y; y <= CITY_ANCHOR.y + 5; y++) {
                 const b = bot.blockAt(new Vec3(x, y, z));
                 if (b && TEST_MATERIALS.has(b.name)) {
                   const key = posKey(x, y, z);
+                  if (REMOVE_BLACKLIST.has(key)) continue;
                   if (!REMOVE_QUEUE.has(key)) {
                     REMOVE_QUEUE.set(key, { x, y, z, name: b.name, by: name });
                     log(name, 'PROBLEM FOUND: stray', b.name, 'at', key);
@@ -1068,7 +1199,7 @@ function startPatrolScan(bot, say, name) {
         // Visible dispatch in chat, at most once per 30 s (no spam).
         if (dispatched > 0 && Date.now() - lastChatDispatch > 30000) {
           lastChatDispatch = Date.now();
-          say('Imran, dispatch: amar elakay somossa peyechhi, coordinates log e dilam - thik kore dao.');
+          say('Imran, move out to fix! Problem spotted in my sector - dispatch coordinates logged.');
         }
       } catch (e) { /* scan is best-effort */ }
     }
@@ -1152,12 +1283,15 @@ function startBuilderDuty(bot, say, name) {
     const m = String(message).trim().toLowerCase();
     if (!m.includes('!build')) return;
     let kind = null;
-    if (m.includes('factory') || m.includes('workshop')) kind = 'factory';
+    if (m.includes('machine')) kind = 'machine';
+    else if (m.includes('lamp') || m.includes('light')) kind = 'lamp';
+    else if (m.includes('factory') || m.includes('workshop')) kind = 'factory';
     else if (m.includes('farm')) kind = 'farm';
     else if (m.includes('house')) kind = 'house';
+    else if (m.includes('tower')) kind = 'tower';
     else if (m.includes('pillar')) kind = 'pillar';
     else if (m.includes('wall')) kind = 'wall';
-    if (!kind) { say('Build korte lekho: !build farm / !build factory / !build house / !build wall / !build pillar'); return; }
+    if (!kind) { say('Build korte lekho: !build farm / !build factory / !build machine / !build house / !build tower / !build lamp / !build wall / !build pillar'); return; }
     const now = Date.now();
     if (building || now - lastBuild < 20000) { say('Ekta build cholche, ektu wait koro.'); return; }
     building = true;
@@ -1199,6 +1333,16 @@ function aliveBehavior(name) {
           await sleep(1200);
         }
         if (!bot.entity) break;
+        // Natural rhythm: sometimes stay put and just look around slowly
+        // instead of marching to a new target like a robot.
+        if (role === 'citizen' && Math.random() < 0.25) {
+          for (let g = 0; g < 3 && bot.entity; g++) {
+            const gp = bot.entity.position.offset((Math.random() - 0.5) * 16, 1.5, (Math.random() - 0.5) * 16);
+            await bot.lookAt(gp).catch(() => {});
+            await sleep(1400 + Math.random() * 1200);
+          }
+          continue;
+        }
         // Role-based movement target: police patrol the streets around the
         // city anchor, citizens wander the city/farm/factory area, the
         // builder stays near the build zone.
@@ -1227,7 +1371,24 @@ function aliveBehavior(name) {
         if (now - lastDialogue > 65000 && Math.random() < 0.35) {
           lastDialogue = now;
           if (role === 'builder') say('Farm ba factory banate chaile !build farm / !build factory lekho. Khoti hole !repair lekho, thik hoye jabe.');
-          else if (role === 'citizen') say(LINES[Math.floor(Math.random() * LINES.length)]);
+          else if (role === 'citizen') {
+            // Cinematic reaction: a hostile nearby triggers an alert line.
+            let danger = false;
+            try {
+              for (const e of Object.values(bot.entities)) {
+                if (e && e.position && e !== bot.entity && HOSTILES.has(e.name)
+                    && e.position.distanceTo(bot.entity.position) < 12) { danger = true; break; }
+              }
+            } catch (e) { /* entities scan is best-effort */ }
+            if (danger) say(ALERT_LINES[Math.floor(Math.random() * ALERT_LINES.length)]);
+            else if (isNight(bot) && Math.random() < 0.5) say(NIGHT_LINES[Math.floor(Math.random() * NIGHT_LINES.length)]);
+            else {
+              let line = LINES[Math.floor(Math.random() * LINES.length)];
+              if (line === bot.__lastCitizenLine) line = LINES[(LINES.indexOf(line) + 1) % LINES.length];
+              bot.__lastCitizenLine = line;
+              say(line);
+            }
+          }
         }
       } catch (e) { /* next cycle */ }
     }
