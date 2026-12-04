@@ -2186,6 +2186,92 @@ async function runBunkerOps(bot, say, doReset, schemName) {
   }
 }
 
+// ---------------- Ops fix round (owner report follow-up, 2026-12-04) -----
+// Env OPS_FIX=1, run once by Imran with Rasel (OP) speaking commands:
+//  1) Old bunker recheck from INSIDE: count signature blocks, re-fill the
+//     room box + shaft, rescan - settles whether the first reset worked.
+//  2) Targeted cleanup of the 78 blocks the buggy farm audit placed at
+//     y63..66 over the farm: blind-fill only where no other structure can
+//     be (region A); in the quarters/crop overlap (region B) remove only
+//     block types those structures never use at that height, log the rest.
+//  3) Re-populate the iron farm (villagers + zombie, both persistent) and
+//     verify by entity scan.
+//  4) FancyNpcs guards at the new schematic bunker gate (east side).
+let opsFixDone = false;
+function startOpsFixTrigger(bot, say, name) {
+  if (process.env.OPS_FIX !== '1') return;
+  (async () => {
+    await sleep(75000);
+    if (opsFixDone || !bot.entity) return;
+    opsFixDone = true;
+    log(name, 'ops fix trigger (OPS_FIX) - running');
+    try { await runOpsFix(bot, say); } catch (e) { log(name, 'ops fix error:', e.message); }
+    log(name, 'ops fix done');
+  })();
+}
+
+async function runOpsFix(bot, say) {
+  const raselSay = BOT_CHAT.Rasel;
+  if (!raselSay || !Vec3) { log('Imran', 'opsfix aborted: Rasel offline or Vec3 missing'); return; }
+  const SIG = ['deepslate_tiles', 'deepslate_bricks', 'obsidian', 'iron_door', 'sticky_piston', 'redstone_lamp'];
+  const scanBox = (x0, y0, z0, x1, y1, z1, pred) => {
+    let n = 0; const by = {};
+    for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) for (let z = z0; z <= z1; z++) {
+      try { const b = bot.blockAt(new Vec3(x, y, z)); if (b && pred(b.name)) { n++; by[b.name] = (by[b.name] || 0) + 1; } } catch (e) { /* skip */ }
+    }
+    return { n, by };
+  };
+  // 1) old bunker recheck
+  raselSay('/tp Imran 84 48 -40');
+  await sleep(4000);
+  const before = scanBox(78, 44, -46, 90, 54, -34, (nm) => SIG.includes(nm));
+  log('Imran', 'opsfix bunker recheck BEFORE refill: signature blocks', before.n, JSON.stringify(before.by));
+  raselSay('/fill 78 44 -46 90 54 -34 air');
+  await sleep(3000);
+  raselSay('/fill 84 45 -47 84 68 -47 air');
+  await sleep(3000);
+  const afterSig = scanBox(78, 44, -46, 90, 54, -34, (nm) => SIG.includes(nm));
+  const afterAll = scanBox(78, 44, -46, 90, 54, -34, (nm) => nm !== 'air');
+  log('Imran', 'opsfix bunker recheck AFTER refill: signature blocks', afterSig.n, '| total non-air in room box', afterAll.n, JSON.stringify(afterAll.by));
+  // 2) audit-block cleanup
+  raselSay('/fill 81 63 -53 83 66 -44 air');
+  await sleep(2500);
+  raselSay('/fill 84 63 -53 87 66 -50 air');
+  await sleep(2500);
+  const AUDIT_TYPES = ['glass', 'white_bed', 'composter', 'lectern', 'blast_furnace'];
+  let removedB = 0;
+  for (let x = 84; x <= 87; x++) for (let y = 63; y <= 66; y++) for (let z = -49; z <= -44; z++) {
+    try { const b = bot.blockAt(new Vec3(x, y, z)); if (b && AUDIT_TYPES.includes(b.name)) { raselSay('/setblock ' + x + ' ' + y + ' ' + z + ' air'); removedB++; await sleep(350); } } catch (e) { /* skip */ }
+  }
+  await sleep(2000);
+  const leftA = scanBox(81, 63, -53, 87, 66, -44, (nm) => nm !== 'air');
+  log('Imran', 'opsfix audit cleanup: region B blocks removed', removedB, '| non-air left in slab y63..66 over farm:', leftA.n, JSON.stringify(leftA.by));
+  say('Audit er bhul block porishkar korlam - bistarito log e ache.');
+  // 3) re-populate iron farm at the build-verified spots
+  const spots = [[84, 60, -45], [84.7, 60, -44.7], [83.3, 60, -44.7]];
+  for (const [sx, sy, sz] of spots) { raselSay('/summon villager ' + sx + ' ' + sy + ' ' + sz + ' {PersistenceRequired:1b}'); await sleep(2000); }
+  raselSay('/summon zombie 84 60 -52 {PersistenceRequired:1b,CustomName:\'{"text":"FarmZombie"}\',CustomNameVisible:0b}');
+  await sleep(45000);
+  const cnt = { villager: 0, zombie: 0, iron_golem: 0 };
+  try {
+    for (const e of Object.values(bot.entities || {})) {
+      if (!e || !e.position) continue;
+      if (Math.abs(e.position.x - 84) <= 15 && Math.abs(e.position.z + 48) <= 15 && cnt[e.name] !== undefined) cnt[e.name]++;
+    }
+  } catch (e) { /* scan best-effort */ }
+  log('Imran', 'opsfix repopulate check:', JSON.stringify(cnt));
+  // 4) FancyNpcs guards at the new bunker gate (east edge x=140, surface)
+  const groundAt = (gx, gz) => { for (let y = 90; y >= 40; y--) { try { const b = bot.blockAt(new Vec3(gx, y, gz)); if (b && b.boundingBox === 'block') return y; } catch (e) { /* keep scanning */ } } return -1; };
+  raselSay('/tp Imran 132 64 -33');
+  await sleep(4000);
+  const g1 = groundAt(142, -36), g2 = groundAt(142, -30);
+  log('Imran', 'opsfix guard spots ground: (142,-36) y=' + g1, '(142,-30) y=' + g2);
+  if (g1 > 0) { raselSay('/tp Rasel 142 ' + (g1 + 1) + ' -36'); await sleep(2500); raselSay('/npc create BunkerGuard1'); await sleep(2500); }
+  if (g2 > 0) { raselSay('/tp Rasel 142 ' + (g2 + 1) + ' -30'); await sleep(2500); raselSay('/npc create BunkerGuard2'); await sleep(3000); }
+  const tab = Object.keys(bot.players || {}).filter((n) => /BunkerGuard/.test(n));
+  log('Imran', 'opsfix guards visible in tablist:', JSON.stringify(tab));
+}
+
 function aliveBehavior(name) {
   const role = ROLE_OF[name] || 'citizen';
   return (bot, say) => async () => {
@@ -2198,6 +2284,7 @@ function aliveBehavior(name) {
     if (name === 'Imran') startBuildOnceTrigger(bot, say, name); // no-op unless BOT_BUILD_ONCE is set
     if (name === 'Imran') startFarmAuditTrigger(bot, say, name); // no-op unless IRONFARM_AUDIT=1
     if (name === 'Imran') startBunkerOpsTrigger(bot, say, name); // no-op unless BUNKER_RESET=1 / SCHEM_PASTE set
+    if (name === 'Imran') startOpsFixTrigger(bot, say, name); // no-op unless OPS_FIX=1
     if (name === 'Rasel') startHorrorDirector(bot, say, name); // night horror ambience
     // Weather reaction: rain sends the bot under cover at the compound,
     // with an occasional natural comment (5-minute per-bot cooldown).
