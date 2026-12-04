@@ -32,6 +32,7 @@ const BOT_NAMES = process.env.BOT_ONLY
   : ALL_BOT_NAMES;
 const PM_NAMES = new Set(['DON_GAMER', 'ADMIN_NILOY']);
 const BOT_SET = new Set(BOT_NAMES);
+const ALL_SET = new Set(ALL_BOT_NAMES);
 
 const BOT_PASSWORD = process.env.BOT_PASSWORD || null;
 if (!BOT_PASSWORD) {
@@ -92,6 +93,100 @@ const RULES = [
   '5. Register kore khelte hobe; City er Prodhan Montri (Prime Minister) Boss (ADMIN_NILOY/DON_GAMER) — tar kothai shesh kotha',
 ];
 
+// ---------------- LLM chat brain (free API, env-configured) ----------------
+// Bots stay silent unless a player names them in chat (e.g. "Rasel ...") or
+// uses the !ai prefix. A bare "!ai ..." with no bot named goes to Nabil (the
+// guide). Only the addressed bot replies. Per-bot cooldown 12 s; each LLM
+// call times out at 7 s. No key / HTTP 429 / timeout / any error -> the bot
+// says a role fallback line instead. It never crashes the bot.
+// Config: LLM_API_KEY (required), LLM_MODEL, LLM_API_URL — all env vars.
+// Default endpoint is Google Gemini's OpenAI-compatible API (free tier).
+const LLM_API_KEY = process.env.LLM_API_KEY || '';
+const LLM_MODEL = process.env.LLM_MODEL || 'gemini-2.0-flash';
+const LLM_API_URL = process.env.LLM_API_URL || 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
+const LLM_COOLDOWN_MS = 12000;
+const LLM_TIMEOUT_MS = 7000;
+if (!LLM_API_KEY) {
+  console.log('NOTE: LLM_API_KEY not set; bots will answer with fallback lines only.');
+}
+
+// Personas per the owner's role assignment (2026-12-04): Rasel + Karim are
+// patrol/security (police), Imran is the builder, Sabbir + Rahim + Nabil are
+// citizens. Replies: same language as the player, max 2 short sentences.
+const PERSONAS = {
+  Rasel: { role: 'police', prompt: 'You are Rasel, the head police officer of Boss City, a Minecraft city. You are responsible, calm and protective of the players. Reply in the same language the player used (Bangla, Roman Bangla or English), in at most 2 short sentences. Stay in character; never mention that you are an AI.' },
+  Karim: { role: 'police', prompt: 'You are Karim, a police officer patrolling Boss City, a Minecraft city. You are dutiful and brief. Reply in the same language the player used (Bangla, Roman Bangla or English), in at most 2 short sentences. Stay in character; never mention that you are an AI.' },
+  Imran: { role: 'builder', prompt: 'You are Imran, the builder of Boss City, a Minecraft city. You love building houses, shops and towers from blocks, and you talk happily about construction. Reply in the same language the player used (Bangla, Roman Bangla or English), in at most 2 short sentences. Stay in character; never mention that you are an AI.' },
+  Sabbir: { role: 'citizen', prompt: 'You are Sabbir, a friendly citizen of Boss City, a Minecraft city. You chat warmly and role-play daily city life. Reply in the same language the player used (Bangla, Roman Bangla or English), in at most 2 short sentences. Stay in character; never mention that you are an AI.' },
+  Rahim: { role: 'citizen', prompt: 'You are Rahim, a friendly citizen of Boss City, a Minecraft city. You chat warmly and role-play daily city life. Reply in the same language the player used (Bangla, Roman Bangla or English), in at most 2 short sentences. Stay in character; never mention that you are an AI.' },
+  Nabil: { role: 'citizen', prompt: 'You are Nabil, a friendly citizen and guide of Boss City, a Minecraft city. You welcome players and help them find their way around. Reply in the same language the player used (Bangla, Roman Bangla or English), in at most 2 short sentences. Stay in character; never mention that you are an AI.' },
+};
+const FALLBACK_LINES = {
+  police: [
+    'Duty te achi, elaka nirapod ache.',
+    'Kono somossa hole amake bolo, ami dekhchi.',
+    'Shohorer nirapotta amader dayitto.',
+  ],
+  builder: [
+    'Ekta notun building er kaj cholche ekhon.',
+    'Block ar design niye vabchi, darun kichu hobe!',
+    'Kono ghor banate chaile amake bolo.',
+  ],
+  citizen: [
+    'Valo achi! Shohor ta ghure dekho.',
+    'Aj Boss City te weather ta darun.',
+    'Khelte ashar jonno dhonnobad!',
+  ],
+};
+function pickFallback(botName) {
+  const role = (PERSONAS[botName] && PERSONAS[botName].role) || 'citizen';
+  const lines = FALLBACK_LINES[role];
+  return lines[Math.floor(Math.random() * lines.length)];
+}
+
+async function askLLM(botName, fromUser, question) {
+  if (!LLM_API_KEY) return null;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), LLM_TIMEOUT_MS);
+  try {
+    const res = await fetch(LLM_API_URL, {
+      method: 'POST',
+      signal: ctrl.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${LLM_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model: LLM_MODEL,
+        messages: [
+          { role: 'system', content: PERSONAS[botName].prompt },
+          { role: 'user', content: `${fromUser}: ${question}` },
+        ],
+        max_tokens: 90,
+        temperature: 0.7,
+      }),
+    });
+    if (!res.ok) {
+      log(botName, 'LLM http', res.status);
+      return null;
+    }
+    const data = await res.json();
+    let text = data && data.choices && data.choices[0] && data.choices[0].message
+      ? data.choices[0].message.content : null;
+    if (!text) return null;
+    text = String(text).replace(/\s+/g, ' ').trim();
+    const sentences = text.match(/[^.!?]+[.!?]+["']?/g);
+    if (sentences && sentences.length > 2) text = sentences.slice(0, 2).join(' ').trim();
+    if (text.length > 200) text = text.slice(0, 200);
+    return text || null;
+  } catch (e) {
+    log(botName, 'LLM error:', e.name === 'AbortError' ? 'timeout' : e.message);
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // Generic bot wrapper: connection, chat queue (450ms), AuthMe handling,
 // reconnect with backoff. Behavior is attached by the role functions.
 function createKeeper(name, onSpawn) {
@@ -144,10 +239,51 @@ function createKeeper(name, onSpawn) {
       }
     });
 
+    // --- LLM brain: reply ONLY when this bot is named, or via !ai ---
+    let llmLastReply = 0;
+    let llmBusy = false;
+    bot.on('chat', async (username, message) => {
+      try {
+        if (!username || username === name || ALL_SET.has(username)) return;
+        const raw = String(message || '').trim();
+        if (!raw) return;
+        const lower = raw.toLowerCase();
+        const namedBot = ALL_BOT_NAMES.find((n) => lower.includes(n.toLowerCase()));
+        const aiCmd = lower.startsWith('!ai');
+        if (namedBot && namedBot !== name) return; // another bot was addressed
+        if (!namedBot && !aiCmd) return; // not addressed to anyone
+        if (!namedBot && aiCmd && name !== 'Nabil') return; // bare !ai -> guide only
+        const now = Date.now();
+        if (llmBusy || now - llmLastReply < LLM_COOLDOWN_MS) return;
+        llmBusy = true;
+        llmLastReply = now;
+        let question = raw.replace(/^!ai\s*/i, '');
+        if (namedBot) question = question.replace(new RegExp(namedBot, 'ig'), '');
+        question = question.replace(/^[\s,:;-]+/, '').trim().slice(0, 300);
+        if (!question) question = raw.slice(0, 300);
+        const answer = await askLLM(name, username, question);
+        say(answer || pickFallback(name));
+      } catch (e) {
+        log(name, 'LLM handler error:', e.message);
+      } finally {
+        llmBusy = false;
+      }
+    });
+
     bot.once('spawn', () => {
       clearTimeout(spawnTimer);
       backoff = 60000; // reset on success
       log(name, 'SPAWN OK at', bot.entity.position.toString());
+      // Aternos parks connecting players in a tiny lobby world at about
+      // (1000.5, 53, 1000.5) while the real server is offline. Never stay
+      // there: drop the connection and let the reconnect backoff retry
+      // until the real server is up.
+      const p = bot.entity.position;
+      if (Math.abs(p.x - 1000.5) < 3 && Math.abs(p.z - 1000.5) < 3 && Math.abs(p.y - 53) < 6) {
+        log(name, 'landed in Aternos lobby (server offline) - forcing reconnect');
+        setTimeout(() => { try { bot.end(); } catch (e) { /* already closed */ } }, 3000);
+        return;
+      }
       try {
         const started = onSpawn(bot, say);
         const running = typeof started === 'function' ? started() : started;
@@ -415,7 +551,7 @@ const keepers = [];
 BOT_NAMES.forEach((name, i) => {
   const behavior = LIGHT ? idleBehavior(name) : BEHAVIORS[name]();
   if (i === 0) keepers.push(createKeeper(name, behavior));
-  else setTimeout(() => keepers.push(createKeeper(name, behavior)), i * 4000);
+  else setTimeout(() => keepers.push(createKeeper(name, behavior)), i * 12000);
 });
 
 process.on('SIGTERM', () => { log('SIGTERM received, exiting'); process.exit(0); });
