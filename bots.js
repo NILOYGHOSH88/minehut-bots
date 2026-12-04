@@ -113,6 +113,7 @@ const CITY_PROTECT_RADIUS = 30;
 const REPAIR_SUPPRESS = new Map(); // posKey -> timestamp; cleanup digs land here so repair never undoes cleanup
 const REMOVE_QUEUE = new Map(); // posKey -> {x,y,z,name,by} stray blocks police want Imran to remove
 const REMOVE_BLACKLIST = new Set(); // posKeys that resisted removal - treated as real structures, never touched again this run
+const GHOST_COUNT = new Map(); // posKey -> times the builder found air where police reported a block (stale police world view)
 const BUILT_BLOCKS = new Map(); // "x,y,z" -> block name (bot-built only)
 const REPAIR_QUEUE = new Map(); // "x,y,z" -> {x,y,z,name,tries}
 let repairBusy = false;
@@ -260,14 +261,29 @@ async function runRemoveCycle(bot, say, name) {
           await walkToward(bot, { x: job.x, z: job.z }, { maxMs: 3000, stopDist: 2.4 });
         }
         let blk = bot.blockAt(new Vec3(job.x, job.y, job.z));
-        if (!blk || blk.name !== job.name) {
-          if (blk && blk.name !== 'air') {
+        if (!blk || blk.name === 'air') {
+          // Police reported a block here but the builder sees air: a
+          // ghost from a stale police world view (missed block-change
+          // packet). One sighting can be a race with cleanup, so strike
+          // twice, then blacklist the coordinate for good.
+          const strikes = (GHOST_COUNT.get(key) || 0) + 1;
+          GHOST_COUNT.set(key, strikes);
+          if (strikes >= 2) {
             REMOVE_BLACKLIST.add(key);
-            log(name, 'remove skipped at', key, '- world shows', blk.name, 'not', job.name, '(likely real structure); blacklisted');
+            log(name, 'remove ghost at', key, '- police see', job.name, 'but builder sees air x' + strikes, '; blacklisted, patrol will stop flagging it');
+          } else {
+            log(name, 'remove unverified at', key, '- builder sees air (strike 1), will recheck once');
           }
           REMOVE_QUEUE.delete(key);
           continue;
         }
+        if (blk.name !== job.name) {
+          REMOVE_BLACKLIST.add(key);
+          log(name, 'remove skipped at', key, '- world shows', blk.name, 'not', job.name, '(likely real structure); blacklisted');
+          REMOVE_QUEUE.delete(key);
+          continue;
+        }
+        GHOST_COUNT.delete(key);
         // Get properly within dig range before trying (straight-line
         // movement often stops short against buildings/terrain).
         if (bot.entity.position.distanceTo(new Vec3(job.x, job.y, job.z)) > 3.4) {
