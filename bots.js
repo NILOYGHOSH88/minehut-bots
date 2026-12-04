@@ -2346,6 +2346,58 @@ function startCrackshotTest(bot, say, name) {
   })();
 }
 
+// ---------------- Iron farm zombie fix (follow-up 2026-12-04) -----------
+// Env ZOMBIE_FIX=1, run by Imran: the re-populated FarmZombie was summoned
+// (server-confirmed) but a scan 45s later found 0 - most likely it burned
+// in daylight, since the cage top lets sky light through. This time the
+// zombie wears an iron helmet (armoured mobs do not burn) and the check
+// waits a full 60s before scanning.
+let zombieFixDone = false;
+function startZombieFixTrigger(bot, say, name) {
+  if (process.env.ZOMBIE_FIX !== '1') return;
+  (async () => {
+    await sleep(60000);
+    if (zombieFixDone || !bot.entity) return;
+    zombieFixDone = true;
+    log(name, 'zombie fix trigger (ZOMBIE_FIX) - running');
+    try { await runZombieFix(bot, say); } catch (e) { log(name, 'zombiefix error:', e.message); }
+    log(name, 'zombiefix done');
+  })();
+}
+
+async function runZombieFix(bot, say) {
+  if (!Vec3) { log('Imran', 'zombiefix aborted: Vec3 missing'); return; }
+  const rsay = (m) => { const f = BOT_CHAT.Rasel; if (f) f(m); else log('Imran', 'zombiefix: Rasel channel missing'); };
+  let waited = 0;
+  while (waited < 150000) {
+    const at = SPAWN_AT.Rasel || 0;
+    if (at && Date.now() - at > 40000) break;
+    await sleep(5000); waited += 5000;
+  }
+  if (!SPAWN_AT.Rasel || Date.now() - SPAWN_AT.Rasel <= 40000) { log('Imran', 'zombiefix ABORT: Rasel never became stable'); return; }
+  rsay('/tp Imran 84 62 -45');
+  let ok = false;
+  for (let i = 0; i < 12; i++) {
+    await sleep(1000);
+    if (!bot.entity) break;
+    const pp = bot.entity.position;
+    if (Math.abs(pp.x - 84) < 7 && Math.abs(pp.z + 45) < 7) { ok = true; break; }
+  }
+  log('Imran', 'zombiefix tp to farm confirmed:', ok);
+  if (!ok) return;
+  await sleep(2500);
+  rsay('/summon zombie 84 60 -52 {PersistenceRequired:1b,CanPickUpLoot:0b,CustomName:\'{"text":"FarmZombie"}\',CustomNameVisible:0b,ArmorItems:[{},{},{},{id:"minecraft:iron_helmet",count:1}]}');
+  await sleep(60000);
+  const cnt = { villager: 0, zombie: 0, iron_golem: 0 };
+  try {
+    for (const e of Object.values(bot.entities || {})) {
+      if (!e || !e.position) continue;
+      if (Math.abs(e.position.x - 84) <= 15 && Math.abs(e.position.z + 48) <= 15 && cnt[e.name] !== undefined) cnt[e.name]++;
+    }
+  } catch (e) { /* scan best-effort */ }
+  log('Imran', 'zombiefix check:', JSON.stringify(cnt));
+}
+
 function aliveBehavior(name) {
   const role = ROLE_OF[name] || 'citizen';
   return (bot, say) => async () => {
@@ -2361,6 +2413,7 @@ function aliveBehavior(name) {
     if (name === 'Imran') startBunkerOpsTrigger(bot, say, name); // no-op unless BUNKER_RESET=1 / SCHEM_PASTE set
     if (name === 'Imran') startOpsFixTrigger(bot, say, name); // no-op unless OPS_FIX=1
     if (name === 'Rasel') startCrackshotTest(bot, say, name); // no-op unless CRACKSHOT_TEST=1
+    if (name === 'Imran') startZombieFixTrigger(bot, say, name); // no-op unless ZOMBIE_FIX=1
     if (name === 'Rasel') startHorrorDirector(bot, say, name); // night horror ambience
     // Weather reaction: rain sends the bot under cover at the compound,
     // with an occasional natural comment (5-minute per-bot cooldown).
