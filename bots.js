@@ -259,12 +259,32 @@ async function runRemoveCycle(bot, say, name) {
         if (Vec3 && bot.entity.position.distanceTo(new Vec3(job.x, job.y, job.z)) > 4) {
           await walkToward(bot, { x: job.x, z: job.z }, { maxMs: 3000, stopDist: 2.4 });
         }
-        const blk = bot.blockAt(new Vec3(job.x, job.y, job.z));
-        if (!blk || blk.name !== job.name) { REMOVE_QUEUE.delete(key); continue; }
-        await Promise.race([
-          bot.dig(blk),
-          sleep(7000).then(() => { throw new Error('dig timeout'); }),
-        ]);
+        let blk = bot.blockAt(new Vec3(job.x, job.y, job.z));
+        if (!blk || blk.name !== job.name) {
+          if (blk && blk.name !== 'air') {
+            REMOVE_BLACKLIST.add(key);
+            log(name, 'remove skipped at', key, '- world shows', blk.name, 'not', job.name, '(likely real structure); blacklisted');
+          }
+          REMOVE_QUEUE.delete(key);
+          continue;
+        }
+        // Get properly within dig range before trying (straight-line
+        // movement often stops short against buildings/terrain).
+        if (bot.entity.position.distanceTo(new Vec3(job.x, job.y, job.z)) > 3.4) {
+          await walkToward(bot, { x: job.x, z: job.z }, { maxMs: 3500, stopDist: 1.2 });
+          blk = bot.blockAt(new Vec3(job.x, job.y, job.z));
+        }
+        try {
+          await Promise.race([
+            bot.dig(blk),
+            sleep(7000).then(() => { throw new Error('dig timeout'); }),
+          ]);
+        } catch (digErr) {
+          REMOVE_BLACKLIST.add(key);
+          log(name, 'remove dig FAILED at', key, '-', digErr.message, '; blacklisted, will not retry');
+          REMOVE_QUEUE.delete(key);
+          continue;
+        }
         await sleep(1200); // let the server confirm the dig before judging
         const after = bot.blockAt(new Vec3(job.x, job.y, job.z));
         if (after && after.name === 'air') {
@@ -276,7 +296,11 @@ async function runRemoveCycle(bot, say, name) {
           log(name, 'remove did NOT stick at', key, '- blacklisted as likely real structure / unreachable, will not touch again');
         }
         REMOVE_QUEUE.delete(key);
-      } catch (e) { REMOVE_QUEUE.delete(key); }
+      } catch (e) {
+        REMOVE_BLACKLIST.add(key);
+        log(name, 'remove job error at', key, '-', e.message, '; blacklisted');
+        REMOVE_QUEUE.delete(key);
+      }
       await sleep(150);
     }
   } catch (e) { log(name, 'remove cycle error:', e.message); }
@@ -354,7 +378,10 @@ const RULES = [
 // Config: LLM_API_KEY (required), LLM_MODEL, LLM_API_URL — all env vars.
 // Default endpoint is Google Gemini's OpenAI-compatible API (free tier).
 const LLM_API_KEY = process.env.LLM_API_KEY || '';
-const LLM_MODEL = process.env.LLM_MODEL || 'gemini-2.5-flash';
+const LLM_MODELS = process.env.LLM_MODEL
+  ? [process.env.LLM_MODEL]
+  : ['gemini-3.5-flash', 'gemini-3-flash', 'gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-2.5-flash-lite'];
+let llmModelOk = null;
 const LLM_API_URL = process.env.LLM_API_URL || 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
 const LLM_COOLDOWN_MS = 12000;
 const LLM_TIMEOUT_MS = 7000;
@@ -398,6 +425,18 @@ function pickFallback(botName) {
 
 async function askLLM(botName, fromUser, question) {
   if (!LLM_API_KEY) return null;
+  const modelsToTry = llmModelOk ? [llmModelOk] : LLM_MODELS;
+  for (const model of modelsToTry) {
+    const out = await askLLMOnce(botName, fromUser, question, model);
+    if (out !== undefined) return out; // answer string, or null for non-model failures
+  }
+  return null;
+}
+
+// Returns a string on success, null on a non-model failure (rate limit,
+// network, bad key), and undefined ONLY on a model-availability 404 so
+// the caller tries the next candidate model.
+async function askLLMOnce(botName, fromUser, question, model) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), LLM_TIMEOUT_MS);
   try {
@@ -409,7 +448,7 @@ async function askLLM(botName, fromUser, question) {
         'Authorization': `Bearer ${LLM_API_KEY}`,
       },
       body: JSON.stringify({
-        model: LLM_MODEL,
+        model,
         messages: [
           { role: 'system', content: PERSONAS[botName].prompt },
           { role: 'user', content: `${fromUser}: ${question}` },
@@ -420,9 +459,14 @@ async function askLLM(botName, fromUser, question) {
     });
     if (!res.ok) {
       let body = '';
-      try { body = (await res.text()).replace(/\s+/g, ' ').slice(0, 160); } catch (e) { /* ignore */ }
-      log(botName, 'LLM http', res.status, body);
+      try { body = (await res.text()).replace(/\s+/g, ' ').slice(0, 400); } catch (e) { /* ignore */ }
+      log(botName, 'LLM http', res.status, 'model', model, body);
+      if (res.status === 404) return undefined; // model unavailable -> try next
       return null;
+    }
+    if (!llmModelOk) {
+      llmModelOk = model;
+      log(botName, 'LLM model OK:', model);
     }
     const data = await res.json();
     let text = data && data.choices && data.choices[0] && data.choices[0].message
