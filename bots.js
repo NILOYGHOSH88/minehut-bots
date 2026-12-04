@@ -95,6 +95,7 @@ const SETUP_COMMANDS = [
   '/lp user Rahim parent set citizen',
   '/lp user Nabil parent set citizen',
   '/gamemode creative Imran',
+  '/lp user Imran permission set worldguard.region.bypass.* true',
   '/gamemode adventure Karim',
   '/gamemode adventure Rasel',
   '/gamerule mobGriefing false',
@@ -1124,6 +1125,20 @@ function buildCellsFor(kind) {
     }
     for (let u = -1; u <= 1; u++) for (let v = 7; v <= 9; v++) add(u, v, 2, 'glass'); // cage roof
     add(-3, 2, 0, 'torch'); add(3, 6, 0, 'torch'); // spawn-proofing lights
+  } else if (kind === 'goldfarm') {
+    // Double nether-portal zombified-piglin farm (v1): stone platform,
+    // two obsidian frames, hopper/chest collection at the base.
+    for (let u = -3; u <= 3; u++) for (let v = 0; v <= 4; v++) add(u, v, 0, 'stone_bricks'); // platform 7x5
+    for (const c of [-2, 2]) {
+      add(c - 1, 2, 1, 'obsidian'); add(c, 2, 1, 'obsidian'); add(c + 1, 2, 1, 'obsidian'); // frame base
+      add(c - 1, 2, 2, 'obsidian'); add(c + 1, 2, 2, 'obsidian');
+      add(c - 1, 2, 3, 'obsidian'); add(c + 1, 2, 3, 'obsidian');
+      add(c - 1, 2, 4, 'obsidian'); add(c, 2, 4, 'obsidian'); add(c + 1, 2, 4, 'obsidian'); // frame top
+      add(c, 2, 2, 'nether_portal'); add(c, 2, 3, 'nether_portal'); // lit later by Rasel /setblock
+    }
+    add(-3, 4, 1, 'chest'); add(3, 4, 1, 'chest');
+    add(-2, 4, 1, 'hopper'); add(2, 4, 1, 'hopper');
+    add(-3, 0, 1, 'torch'); add(3, 0, 1, 'torch');
   } else if (kind === 'bunker') {
     // Fortified war bunker (surface stronghold): deepslate-tile floor,
     // deepslate-brick walls with obsidian corners, solid roof, an iron
@@ -1157,6 +1172,7 @@ async function buildStructure(bot, kind, say) {
   }
   bot.__busyBuild = true;
   try {
+    if (kind === 'bunker') return await buildBunkerViaCommands(bot, say);
     const result = await buildStructureInner(bot, kind, say);
     if (result && result.cells && result.cells.length) {
       let present = 0;
@@ -1177,6 +1193,10 @@ async function buildStructure(bot, kind, say) {
       }
       // Iron farm verified: publish the site, announce, and let Rasel
       // populate it with villagers + the caged zombie.
+      if (kind === 'goldfarm' && result.site && result.site.portalCells && result.site.portalCells.length
+          && present >= result.cells.length * 0.6) {
+        lightGoldfarmPortals(result.site.portalCells);
+      }
       if (kind === 'ironfarm' && result.site && result.site.villager && result.site.zombie
           && present >= result.cells.length * 0.6) {
         IRONFARM_SITE.villager = result.site.villager;
@@ -1223,9 +1243,25 @@ async function populateIronFarm() {
   }
 }
 
+const BUILD_SITE = { x: 84, z: -40 }; // industrial/war compound, ~150 blocks from the city anchor
+
 async function buildStructureInner(bot, kind, say) {
-  // Zone control: never build in the city centre / near spawn. If Imran is
-  // too close, he first walks out to the build zone (>= 28 blocks away).
+  // Zone control: never build in the city centre / near spawn. Preferred
+  // route: Rasel teleports Imran straight to the build compound (no
+  // pathfinding, no stuck walks). Fallback: walk out as before.
+  try {
+    const posT = bot.entity.position;
+    const dSite = Math.hypot(posT.x - BUILD_SITE.x, posT.z - BUILD_SITE.z);
+    const wrongHeight = posT.y < 60 || posT.y > 74;
+    if (dSite > 25 || wrongHeight) {
+      const raselSay = BOT_CHAT.Rasel;
+      if (raselSay) {
+        raselSay('/tp Imran ' + BUILD_SITE.x + ' 80 ' + BUILD_SITE.z);
+        log('Imran', 'build site: Rasel teleported Imran to', BUILD_SITE.x + ',80,' + BUILD_SITE.z);
+        await sleep(3500);
+      }
+    }
+  } catch (e) { log('Imran', 'build site tp error:', e.message); }
   try {
     const pos0 = bot.entity.position;
     const d0 = Math.hypot(pos0.x - CITY_ANCHOR.x, pos0.z - CITY_ANCHOR.z);
@@ -1281,6 +1317,9 @@ async function buildStructureInner(bot, kind, say) {
       return null;
     };
     site = { villager: toWorldFloor(0, 1), zombie: toWorldFloor(0, 8) };
+  }
+  if (kind === 'goldfarm') {
+    site = { portalCells: resolved.filter((c) => c.block === 'nether_portal').map((c) => ({ x: c.x, y: c.y, z: c.z })) };
   }
   // Place row by row (local v = depth row): walk close to each row first,
   // because the server rejects placements beyond reach (~5 blocks).
@@ -1464,7 +1503,8 @@ function startBuilderDuty(bot, say, name) {
     const m = String(message).trim().toLowerCase();
     if (!m.includes('!build')) return;
     let kind = null;
-    if (m.includes('bunker')) kind = 'bunker';
+    if (m.includes('goldfarm')) kind = 'goldfarm';
+    else if (m.includes('bunker')) kind = 'bunker';
     else if (m.includes('ironfarm')) kind = 'ironfarm'; // before 'farm': "ironfarm" contains "farm"
     else if (m.includes('machine')) kind = 'machine';
     else if (m.includes('lamp') || m.includes('light')) kind = 'lamp';
@@ -1474,7 +1514,7 @@ function startBuilderDuty(bot, say, name) {
     else if (m.includes('tower')) kind = 'tower';
     else if (m.includes('pillar')) kind = 'pillar';
     else if (m.includes('wall')) kind = 'wall';
-    if (!kind) { say('Build korte lekho: !build farm / !build factory / !build machine / !build house / !build tower / !build lamp / !build wall / !build pillar / !build ironfarm / !build bunker'); return; }
+    if (!kind) { say('Build korte lekho: !build farm / !build factory / !build machine / !build house / !build tower / !build lamp / !build wall / !build pillar / !build ironfarm / !build bunker / !build goldfarm'); return; }
     const now = Date.now();
     if (building || now - lastBuild < 20000) { say('Ekta build cholche, ektu wait koro.'); return; }
     building = true;
@@ -1542,6 +1582,88 @@ function startBuildOnceTrigger(bot, say, name) {
     }
     log(name, 'build-once queue finished:', BUILD_ONCE_KINDS.join(','));
   })();
+}
+
+async function lightGoldfarmPortals(portalCells) {
+  const raselSay = BOT_CHAT.Rasel;
+  if (!raselSay) { log('Imran', 'goldfarm portal lighting skipped: Rasel not online'); return; }
+  try {
+    for (const c of portalCells) {
+      raselSay('/setblock ' + c.x + ' ' + c.y + ' ' + c.z + ' nether_portal');
+      await sleep(800);
+    }
+    log('Imran', 'goldfarm portals lit at', portalCells.length, 'cells');
+  } catch (e) { log('Imran', 'goldfarm portal lighting error:', e.message); }
+}
+
+// Underground bunker, built by Rasel's OP commands (fills/setblocks) at
+// fixed coordinates under the build compound, then verified block by
+// block from inside by Imran. Room: x 78..90, y 44..54, z -46..-34;
+// entrance shaft at (84, -47) with ladders, iron door + piston frame.
+async function buildBunkerViaCommands(bot, say) {
+  const raselSay = BOT_CHAT.Rasel;
+  if (!raselSay) { log('Imran', 'bunker skipped: Rasel not online'); return false; }
+  const cmds = [
+    '/fill 78 44 -46 90 44 -34 deepslate_tiles',
+    '/fill 78 45 -46 90 54 -34 deepslate_bricks',
+    '/fill 79 45 -45 89 52 -35 air',
+    '/fill 78 45 -46 78 54 -46 obsidian',
+    '/fill 90 45 -46 90 54 -46 obsidian',
+    '/fill 78 45 -34 78 54 -34 obsidian',
+    '/fill 90 45 -34 90 54 -34 obsidian',
+    '/fill 84 45 -46 84 46 -46 air',
+    '/fill 84 45 -47 84 68 -47 air',
+    '/fill 84 45 -47 84 66 -47 ladder[facing=south]',
+    '/setblock 84 45 -46 iron_door[facing=south,half=lower]',
+    '/setblock 84 46 -46 iron_door[facing=south,half=upper]',
+    '/setblock 83 45 -46 sticky_piston[facing=east]',
+    '/setblock 85 45 -46 sticky_piston[facing=west]',
+    '/setblock 84 52 -40 redstone_lamp',
+    '/setblock 85 52 -40 lever[facing=east]',
+    '/setblock 80 45 -44 chest',
+    '/setblock 88 45 -44 chest',
+    '/setblock 80 45 -36 crafting_table',
+    '/setblock 88 45 -36 anvil',
+    '/setblock 84 45 -35 enchanting_table',
+    '/summon armor_stand 82 45 -36',
+    '/summon armor_stand 86 45 -36',
+  ];
+  try {
+    for (const cmd of cmds) { raselSay(cmd); await sleep(1200); }
+    log('Imran', 'bunker commands sent:', cmds.length);
+    if (say) say('Bunker toiri hochche - underground war room!');
+    // Send Imran inside and verify the room block by block.
+    raselSay('/tp Imran 84 46 -40');
+    await sleep(3500);
+    const checks = [
+      [84, 44, -40, 'deepslate_tiles'],
+      [78, 50, -40, 'deepslate_bricks'],
+      [78, 50, -46, 'obsidian'],
+      [84, 48, -40, 'air'],
+      [84, 45, -46, 'iron_door'],
+      [84, 52, -40, 'redstone_lamp'],
+      [80, 45, -44, 'chest'],
+    ];
+    let ok = 0;
+    for (const [x, y, z, want] of checks) {
+      try {
+        const b = bot.blockAt(new Vec3(x, y, z));
+        if (b && b.name === want) ok++;
+        else log('Imran', 'bunker check miss at', posKey(x, y, z), '- want', want, 'got', b ? b.name : 'null');
+      } catch (e) { /* counted as miss */ }
+    }
+    log('Imran', 'build bunker verified:', ok, 'of', checks.length, 'sample checks');
+    log('Imran', 'build bunker site: x 78 .. 90 | y 44 .. 54 | z -46 .. -34 | entrance shaft at 84, -47 (ladders), door at 84, 45, -46');
+    // Light the lamp: flip the lever beside it.
+    try {
+      const lb = bot.blockAt(new Vec3(85, 52, -40));
+      if (lb && lb.name === 'lever') { await bot.activateBlock(lb); log('Imran', 'bunker lever activated - lamp on'); }
+    } catch (e) { log('Imran', 'bunker lever activation failed:', e.message); }
+    return ok >= 4;
+  } catch (e) {
+    log('Imran', 'bunker build error:', e.message);
+    return false;
+  }
 }
 
 function aliveBehavior(name) {
