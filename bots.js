@@ -154,6 +154,7 @@ const SETUP_COMMANDS = [
   '/gamemode adventure Rasel',
   '/gamerule mobGriefing false',
   '/gamerule doFireTick false',
+  '/gamerule sendCommandFeedback true',
 ];
 
 // ---------------- Auto-repair / anti-grief (shared, RAM-light) -------------
@@ -694,6 +695,7 @@ function createKeeper(name, onSpawn) {
       }
     });
     bot.on('login', () => log(name, 'LOGIN OK'));
+    bot.on('message', (msg) => { try { const t = msg.toString(); if (/TPS from|Filled|Summoned|NPC|weapon|Weapon|AK-47/i.test(t)) log(name, 'server msg:', t.slice(0, 220)); } catch (e) { /* ignore */ } });
     bot.on('kicked', (r) => {
       let s;
       try { s = JSON.stringify(r); } catch (e) { s = String(r); }
@@ -2060,7 +2062,7 @@ const HORROR_LINES = [
   'Ondhokar ghoniye aschhe - bunker er dorja bondho rakho.',
 ];
 function startHorrorDirector(bot, say, name) {
-  let nextSound = 0, nextThunder = 0, nextDark = 0, nextWarn = 0;
+  let nextSound = 0, nextThunder = 0, nextDark = 0, nextWarn = 0, nextBloodMoon = 0;
   log(name, 'horror director active (night ambience module)');
   const timer = setInterval(() => {
     try {
@@ -2077,6 +2079,19 @@ function startHorrorDirector(bot, say, name) {
         log(name, 'horror: played', snd, 'for', real.join(','));
         if (now >= nextThunder && Math.random() < 0.35) { nextThunder = now + 360000; say('/weather thunder 120'); log(name, 'horror: thunder weather set for 120s'); }
         if (now >= nextDark && Math.random() < 0.3) { nextDark = now + 300000; say('/effect give @a minecraft:darkness 4 0 true'); log(name, 'horror: darkness pulse 4s on @a'); }
+      }
+      if (t >= 17500 && now >= nextBloodMoon) {
+        nextBloodMoon = now + 1200000;
+        if (Math.random() < 0.55) {
+          say('/title @a title {"text":"BLOOD MOON","color":"dark_red","bold":true}');
+          say('/title @a subtitle {"text":"Aajker raat shohoor er jonno bipodjonok - shobai sotorko thako!","color":"red"}');
+          say('/weather thunder 240');
+          say('/effect give @a minecraft:darkness 6 0 true');
+          if (BOT_CHAT.Nabil) BOT_CHAT.Nabil('BLOOD MOON uthse! Bahire ber hole nijer dayitte - bunker er kachakachi thako!');
+          log(name, 'horror: BLOOD MOON event fired');
+        } else {
+          log(name, 'horror: blood moon chance passed (no event this night)');
+        }
       }
       if (t >= 18000 && now >= nextWarn) {
         nextWarn = now + 180000;
@@ -2197,6 +2212,7 @@ async function runBunkerOps(bot, say, doReset, schemName) {
 //  3) Re-populate the iron farm (villagers + zombie, both persistent) and
 //     verify by entity scan.
 //  4) FancyNpcs guards at the new schematic bunker gate (east side).
+const SPAWN_AT = {};
 let opsFixDone = false;
 function startOpsFixTrigger(bot, say, name) {
   if (process.env.OPS_FIX !== '1') return;
@@ -2211,8 +2227,31 @@ function startOpsFixTrigger(bot, say, name) {
 }
 
 async function runOpsFix(bot, say) {
-  const raselSay = BOT_CHAT.Rasel;
-  if (!raselSay || !Vec3) { log('Imran', 'opsfix aborted: Rasel offline or Vec3 missing'); return; }
+  if (!Vec3) { log('Imran', 'opsfix aborted: Vec3 missing'); return; }
+  const rsay = (m) => { const f = BOT_CHAT.Rasel; if (f) f(m); else log('Imran', 'opsfix: Rasel channel missing for:', m); };
+  // Wait until Rasel has been spawned and stable for 40s. Session 2 failed
+  // because Rasel's first connection landed in the Aternos lobby and was
+  // replaced; a say-channel captured from the dead instance ate every
+  // command and Imran scanned unloaded chunks (all-zero false results).
+  let waited = 0;
+  while (waited < 150000) {
+    const at = SPAWN_AT.Rasel || 0;
+    if (at && Date.now() - at > 40000) break;
+    await sleep(5000); waited += 5000;
+  }
+  if (!SPAWN_AT.Rasel || Date.now() - SPAWN_AT.Rasel <= 40000) { log('Imran', 'opsfix ABORT: Rasel never became stable'); return; }
+  log('Imran', 'opsfix: Rasel stable - starting. Imran at', bot.entity ? bot.entity.position.toString() : 'n/a');
+  const tpImran = async (x, y, z) => {
+    rsay('/tp Imran ' + x + ' ' + y + ' ' + z);
+    for (let i = 0; i < 12; i++) {
+      await sleep(1000);
+      if (!bot.entity) return false;
+      const pp = bot.entity.position;
+      if (Math.abs(pp.x - x) < 7 && Math.abs(pp.z - z) < 7) { log('Imran', 'opsfix tp confirmed at', pp.toString()); await sleep(2500); return true; }
+    }
+    log('Imran', 'opsfix tp NOT confirmed for', x, y, z, '- Imran at', bot.entity ? bot.entity.position.toString() : 'n/a');
+    return false;
+  };
   const SIG = ['deepslate_tiles', 'deepslate_bricks', 'obsidian', 'iron_door', 'sticky_piston', 'redstone_lamp'];
   const scanBox = (x0, y0, z0, x1, y1, z1, pred) => {
     let n = 0; const by = {};
@@ -2221,36 +2260,36 @@ async function runOpsFix(bot, say) {
     }
     return { n, by };
   };
-  // 1) old bunker recheck
-  raselSay('/tp Imran 84 48 -40');
-  await sleep(4000);
+  // 1) old bunker recheck (only with a confirmed TP - loaded chunks)
+  if (!await tpImran(84, 48, -40)) { log('Imran', 'opsfix ABORT: cannot reach bunker site'); return; }
   const before = scanBox(78, 44, -46, 90, 54, -34, (nm) => SIG.includes(nm));
   log('Imran', 'opsfix bunker recheck BEFORE refill: signature blocks', before.n, JSON.stringify(before.by));
-  raselSay('/fill 78 44 -46 90 54 -34 air');
+  rsay('/fill 78 44 -46 90 54 -34 air');
   await sleep(3000);
-  raselSay('/fill 84 45 -47 84 68 -47 air');
+  rsay('/fill 84 45 -47 84 68 -47 air');
   await sleep(3000);
   const afterSig = scanBox(78, 44, -46, 90, 54, -34, (nm) => SIG.includes(nm));
   const afterAll = scanBox(78, 44, -46, 90, 54, -34, (nm) => nm !== 'air');
   log('Imran', 'opsfix bunker recheck AFTER refill: signature blocks', afterSig.n, '| total non-air in room box', afterAll.n, JSON.stringify(afterAll.by));
   // 2) audit-block cleanup
-  raselSay('/fill 81 63 -53 83 66 -44 air');
+  rsay('/fill 81 63 -53 83 66 -44 air');
   await sleep(2500);
-  raselSay('/fill 84 63 -53 87 66 -50 air');
+  rsay('/fill 84 63 -53 87 66 -50 air');
   await sleep(2500);
   const AUDIT_TYPES = ['glass', 'white_bed', 'composter', 'lectern', 'blast_furnace'];
   let removedB = 0;
   for (let x = 84; x <= 87; x++) for (let y = 63; y <= 66; y++) for (let z = -49; z <= -44; z++) {
-    try { const b = bot.blockAt(new Vec3(x, y, z)); if (b && AUDIT_TYPES.includes(b.name)) { raselSay('/setblock ' + x + ' ' + y + ' ' + z + ' air'); removedB++; await sleep(350); } } catch (e) { /* skip */ }
+    try { const b = bot.blockAt(new Vec3(x, y, z)); if (b && AUDIT_TYPES.includes(b.name)) { rsay('/setblock ' + x + ' ' + y + ' ' + z + ' air'); removedB++; await sleep(350); } } catch (e) { /* skip */ }
   }
   await sleep(2000);
   const leftA = scanBox(81, 63, -53, 87, 66, -44, (nm) => nm !== 'air');
   log('Imran', 'opsfix audit cleanup: region B blocks removed', removedB, '| non-air left in slab y63..66 over farm:', leftA.n, JSON.stringify(leftA.by));
   say('Audit er bhul block porishkar korlam - bistarito log e ache.');
-  // 3) re-populate iron farm at the build-verified spots
+  // 3) re-populate iron farm (Imran must be at the farm to verify)
+  if (!await tpImran(84, 62, -45)) { log('Imran', 'opsfix repopulate: tp to farm NOT confirmed - summoning anyway, scan may be invalid'); }
   const spots = [[84, 60, -45], [84.7, 60, -44.7], [83.3, 60, -44.7]];
-  for (const [sx, sy, sz] of spots) { raselSay('/summon villager ' + sx + ' ' + sy + ' ' + sz + ' {PersistenceRequired:1b}'); await sleep(2000); }
-  raselSay('/summon zombie 84 60 -52 {PersistenceRequired:1b,CustomName:\'{"text":"FarmZombie"}\',CustomNameVisible:0b}');
+  for (const [sx, sy, sz] of spots) { rsay('/summon villager ' + sx + ' ' + sy + ' ' + sz + ' {PersistenceRequired:1b}'); await sleep(2000); }
+  rsay('/summon zombie 84 60 -52 {PersistenceRequired:1b,CustomName:\'{"text":"FarmZombie"}\',CustomNameVisible:0b}');
   await sleep(45000);
   const cnt = { villager: 0, zombie: 0, iron_golem: 0 };
   try {
@@ -2262,14 +2301,49 @@ async function runOpsFix(bot, say) {
   log('Imran', 'opsfix repopulate check:', JSON.stringify(cnt));
   // 4) FancyNpcs guards at the new bunker gate (east edge x=140, surface)
   const groundAt = (gx, gz) => { for (let y = 90; y >= 40; y--) { try { const b = bot.blockAt(new Vec3(gx, y, gz)); if (b && b.boundingBox === 'block') return y; } catch (e) { /* keep scanning */ } } return -1; };
-  raselSay('/tp Imran 132 64 -33');
-  await sleep(4000);
+  if (!await tpImran(132, 64, -33)) { log('Imran', 'opsfix guards: tp to bunker NOT confirmed - skipping guards'); return; }
   const g1 = groundAt(142, -36), g2 = groundAt(142, -30);
   log('Imran', 'opsfix guard spots ground: (142,-36) y=' + g1, '(142,-30) y=' + g2);
-  if (g1 > 0) { raselSay('/tp Rasel 142 ' + (g1 + 1) + ' -36'); await sleep(2500); raselSay('/npc create BunkerGuard1'); await sleep(2500); }
-  if (g2 > 0) { raselSay('/tp Rasel 142 ' + (g2 + 1) + ' -30'); await sleep(2500); raselSay('/npc create BunkerGuard2'); await sleep(3000); }
+  if (g1 > 0) { rsay('/tp Rasel 142 ' + (g1 + 1) + ' -36'); await sleep(2500); rsay('/npc create BunkerGuard1'); await sleep(2500); }
+  if (g2 > 0) { rsay('/tp Rasel 142 ' + (g2 + 1) + ' -30'); await sleep(2500); rsay('/npc create BunkerGuard2'); await sleep(3000); }
   const tab = Object.keys(bot.players || {}).filter((n) => /BunkerGuard/.test(n));
   log('Imran', 'opsfix guards visible in tablist:', JSON.stringify(tab));
+}
+
+// ---------------- CrackShot live test (owner order 2026-12-04) -----------
+// Env CRACKSHOT_TEST=1, run by Rasel: /shot list, /shot get AK-47, equip the
+// newly received item, fire 3 shots, then /tps. Command feedback and errors
+// are captured via the server-message listener + the Aternos console log.
+let crackshotTestDone = false;
+function startCrackshotTest(bot, say, name) {
+  if (process.env.CRACKSHOT_TEST !== '1') return;
+  (async () => {
+    await sleep(120000);
+    if (crackshotTestDone || !bot.entity) return;
+    crackshotTestDone = true;
+    try {
+      log(name, 'crackshot test: running /shot list');
+      say('/shot list');
+      await sleep(5000);
+      const beforeSlots = new Set((bot.inventory ? bot.inventory.items() : []).map((i) => i.slot));
+      say('/shot get AK-47');
+      await sleep(4000);
+      const after = bot.inventory ? bot.inventory.items() : [];
+      log(name, 'crackshot test: inventory after get:', JSON.stringify(after.map((i) => i.name)));
+      const gun = after.find((i) => !beforeSlots.has(i.slot)) || null;
+      if (gun) {
+        await bot.equip(gun, 'hand');
+        log(name, 'crackshot test: equipped', gun.name, '- firing 3 shots');
+        for (let k = 0; k < 3; k++) { try { bot.activateItem(); } catch (e) { /* ignore */ } await sleep(700); try { bot.deactivateItem(); } catch (e) { /* ignore */ } await sleep(900); }
+      } else {
+        log(name, 'crackshot test: no new weapon item appeared in inventory');
+      }
+      await sleep(2000);
+      say('/tps');
+      await sleep(4000);
+      log(name, 'crackshot test: done');
+    } catch (e) { log(name, 'crackshot test error:', e.message); }
+  })();
 }
 
 function aliveBehavior(name) {
@@ -2283,8 +2357,10 @@ function aliveBehavior(name) {
     if (name === 'Imran') startIronFarmAutoTrigger(bot, say, name); // no-op unless IRONFARM_ONCE=1
     if (name === 'Imran') startBuildOnceTrigger(bot, say, name); // no-op unless BOT_BUILD_ONCE is set
     if (name === 'Imran') startFarmAuditTrigger(bot, say, name); // no-op unless IRONFARM_AUDIT=1
+    SPAWN_AT[name] = Date.now();
     if (name === 'Imran') startBunkerOpsTrigger(bot, say, name); // no-op unless BUNKER_RESET=1 / SCHEM_PASTE set
     if (name === 'Imran') startOpsFixTrigger(bot, say, name); // no-op unless OPS_FIX=1
+    if (name === 'Rasel') startCrackshotTest(bot, say, name); // no-op unless CRACKSHOT_TEST=1
     if (name === 'Rasel') startHorrorDirector(bot, say, name); // night horror ambience
     // Weather reaction: rain sends the bot under cover at the compound,
     // with an occasional natural comment (5-minute per-bot cooldown).
