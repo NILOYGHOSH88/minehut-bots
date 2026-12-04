@@ -95,8 +95,8 @@ const SETUP_COMMANDS = [
   '/lp user Rahim parent set citizen',
   '/lp user Nabil parent set citizen',
   '/gamemode creative Imran',
-  '/gamemode creative Karim',
-  '/gamemode creative Rasel',
+  '/gamemode adventure Karim',
+  '/gamemode adventure Rasel',
   '/gamerule mobGriefing false',
   '/gamerule doFireTick false',
 ];
@@ -109,7 +109,9 @@ const SETUP_COMMANDS = [
 // Caps keep memory bounded: max 300 queued repairs, max 400 remembered
 // built blocks, max 5 placements per repair cycle, everything try/caught.
 const CITY_ANCHOR = { x: -66, y: 66, z: -40 }; // world spawn set by owner
-const CITY_PROTECT_RADIUS = 45;
+const CITY_PROTECT_RADIUS = 30;
+const REPAIR_SUPPRESS = new Map(); // posKey -> timestamp; cleanup digs land here so repair never undoes cleanup
+const REMOVE_QUEUE = new Map(); // posKey -> {x,y,z,name,by} stray blocks police want Imran to remove
 const BUILT_BLOCKS = new Map(); // "x,y,z" -> block name (bot-built only)
 const REPAIR_QUEUE = new Map(); // "x,y,z" -> {x,y,z,name,tries}
 let repairBusy = false;
@@ -117,6 +119,8 @@ let integrityCursor = 0;
 function posKey(x, y, z) { return x + ',' + y + ',' + z; }
 function queueRepair(x, y, z, blockName, why) {
   if (!blockName || blockName === 'air') return;
+  const sup = REPAIR_SUPPRESS.get(posKey(x, y, z));
+  if (sup && Date.now() - sup < 120000) return; // cleanup removal, not grief
   if (REPAIR_QUEUE.size >= 300) return;
   const key = posKey(x, y, z);
   if (REPAIR_QUEUE.has(key)) return;
@@ -208,7 +212,7 @@ async function runRepairCycle(bot, say, name, manual) {
   repairBusy = true;
   let fixed = 0;
   try {
-    const batch = Array.from(REPAIR_QUEUE.values()).slice(0, 5);
+    const batch = Array.from(REPAIR_QUEUE.values()).slice(0, 8);
     for (const job of batch) {
       try {
         if (Vec3 && bot.entity.position.distanceTo(new Vec3(job.x, job.y, job.z)) > 4) {
@@ -236,6 +240,45 @@ async function runRepairCycle(bot, say, name, manual) {
   return fixed;
 }
 
+async function runRemoveCycle(bot, say, name) {
+  if (!REMOVE_QUEUE.size || !bot.entity) return 0;
+  if (!bot.game || bot.game.gameMode !== 'creative') return 0;
+  let removed = 0;
+  const bySet = new Set();
+  try {
+    const batch = Array.from(REMOVE_QUEUE.values()).slice(0, 4);
+    for (const job of batch) {
+      const key = posKey(job.x, job.y, job.z);
+      try {
+        REPAIR_SUPPRESS.set(key, Date.now());
+        BUILT_BLOCKS.delete(key);
+        if (Vec3 && bot.entity.position.distanceTo(new Vec3(job.x, job.y, job.z)) > 4) {
+          await walkToward(bot, { x: job.x, z: job.z }, { maxMs: 3000, stopDist: 2.4 });
+        }
+        const blk = bot.blockAt(new Vec3(job.x, job.y, job.z));
+        if (!blk || blk.name !== job.name) { REMOVE_QUEUE.delete(key); continue; }
+        await Promise.race([
+          bot.dig(blk),
+          sleep(7000).then(() => { throw new Error('dig timeout'); }),
+        ]);
+        const after = bot.blockAt(new Vec3(job.x, job.y, job.z));
+        if (after && after.name === 'air') {
+          removed++;
+          bySet.add(job.by);
+          log(name, 'removed stray', job.name, 'at', key, '(dispatch by', job.by + ')');
+        }
+        REMOVE_QUEUE.delete(key);
+      } catch (e) { REMOVE_QUEUE.delete(key); }
+      await sleep(150);
+    }
+  } catch (e) { log(name, 'remove cycle error:', e.message); }
+  if (removed > 0) {
+    log(name, 'work order done: removed', removed, 'stray block(s) dispatched by', Array.from(bySet).join(','));
+    if (say) say('Dispatch kaj shesh: ' + removed + ' ta ultapalta block shoralam.');
+  }
+  return removed;
+}
+
 function startRepairDuty(bot, say, name) {
   watchForGrief(bot, name);
   bot.on('chat', async (username, message) => {
@@ -252,9 +295,12 @@ function startRepairDuty(bot, say, name) {
   });
   (async () => {
     while (bot.entity) {
-      await sleep(25000);
+      await sleep(4000);
       if (!bot.entity) break;
-      try { await runRepairCycle(bot, null, name, false); } catch (e) { /* next cycle */ }
+      try {
+        await runRemoveCycle(bot, say, name);
+        await runRepairCycle(bot, null, name, false);
+      } catch (e) { /* next cycle */ }
     }
   })();
 }
@@ -893,6 +939,25 @@ async function buildStructure(bot, kind, say) {
 }
 
 async function buildStructureInner(bot, kind, say) {
+  // Zone control: never build in the city centre / near spawn. If Imran is
+  // too close, he first walks out to the build zone (>= 28 blocks away).
+  try {
+    const pos0 = bot.entity.position;
+    const d0 = Math.hypot(pos0.x - CITY_ANCHOR.x, pos0.z - CITY_ANCHOR.z);
+    if (d0 < 25) {
+      const away = d0 > 1
+        ? { x: CITY_ANCHOR.x + (pos0.x - CITY_ANCHOR.x) / d0 * 32, z: CITY_ANCHOR.z + (pos0.z - CITY_ANCHOR.z) / d0 * 32 }
+        : { x: CITY_ANCHOR.x + 32, z: CITY_ANCHOR.z };
+      log('Imran', 'build zone: too close to spawn (' + Math.round(d0) + '), walking out first');
+      await walkToward(bot, away, { maxMs: 9000, stopDist: 1.5 });
+      const pos1 = bot.entity.position;
+      const d1 = Math.hypot(pos1.x - CITY_ANCHOR.x, pos1.z - CITY_ANCHOR.z);
+      if (d1 < 25) {
+        log('Imran', 'build refused: still too close to spawn (' + Math.round(d1) + ')');
+        return false;
+      }
+    }
+  } catch (e) { /* zone check is best-effort; build continues */ }
   const plan = buildCellsFor(kind);
   if (!plan.length) return false;
   const yaw = bot.entity.yaw;
@@ -948,83 +1013,123 @@ async function buildStructureInner(bot, kind, say) {
   return placed > 0;
 }
 
-// One-time mission self-test, ONLY when BOT_SELFTEST=1 is set in the env.
-// Imran builds a farm and a factory for real, then digs out one of his own
-// built blocks and waits for the auto-repair system to put it back. Every
-// step writes a SELFTEST log line as proof. The env var is removed after
-// the test, so normal restarts never re-run it.
-function startSelfTest(bot, say, name) {
-  if (process.env.BOT_SELFTEST !== '1') return;
-  if (name !== 'Imran') return;
+const TEST_MATERIALS = new Set(['stone_bricks', 'oak_planks', 'pumpkin', 'melon',
+  'oak_fence', 'iron_block', 'glass', 'bricks', 'furnace', 'crafting_table', 'dirt']);
+function startPatrolScan(bot, say, name) {
+  let lastChatDispatch = 0;
   (async () => {
-    await sleep(80000); // let Rasel's setup sequence apply creative first
-    if (!bot.entity) return;
-    if (!bot.game || bot.game.gameMode !== 'creative') {
-      log(name, 'SELFTEST SKIP: Imran not in creative mode - build/repair test cannot run');
-      say('Self-test: creative mode paini, build test holo na.');
-      return;
-    }
-    let farmOk = false;
-    let factoryOk = false;
-    let repairResult = 'not run';
-    try {
-      say('Mission self-test shuru: age farm banachhi.');
-      farmOk = await buildStructure(bot, 'farm', say);
-      log(name, 'SELFTEST build farm ok:', farmOk);
-      await bot.look(bot.entity.yaw + Math.PI / 2, 0).catch(() => {});
-      await sleep(800);
-      say('Ebar factory banachhi.');
-      factoryOk = await buildStructure(bot, 'factory', say);
-      log(name, 'SELFTEST build factory ok:', factoryOk);
-    } catch (e) {
-      log(name, 'SELFTEST build error:', e.message);
-    }
-    // Break one of Imran's own built blocks, then watch auto-repair.
-    try {
-      let bestKey = null;
-      let bestDist = 7;
-      for (const key of BUILT_BLOCKS.keys()) {
-        const [bx, by, bz] = key.split(',').map(Number);
-        const d = bot.entity.position.distanceTo(new Vec3(bx, by, bz));
-        if (d < bestDist) { bestDist = d; bestKey = key; }
-      }
-      if (!bestKey) {
-        repairResult = 'SKIP - no built block within reach';
-        log(name, 'SELFTEST repair', repairResult);
-      } else {
-        const [bx, by, bz] = bestKey.split(',').map(Number);
-        await walkToward(bot, { x: bx, z: bz }, { maxMs: 3000, stopDist: 2.4 });
-        const blk = bot.blockAt(new Vec3(bx, by, bz));
-        if (!blk || blk.name === 'air') {
-          repairResult = 'SKIP - target block already air';
-          log(name, 'SELFTEST repair', repairResult);
-        } else {
-          const targetName = blk.name;
-          await Promise.race([
-            bot.dig(blk),
-            sleep(9000).then(() => { throw new Error('dig timeout'); }),
-          ]);
-          log(name, 'SELFTEST broke built block', targetName, 'at', bestKey);
-          say('Self-test: ekta block venge dilam, auto-repair er opekkha...');
-          const t0 = Date.now();
-          repairResult = 'FAIL - not restored in 90 s';
-          while (Date.now() - t0 < 90000) {
-            await sleep(5000);
-            const cur = bot.blockAt(new Vec3(bx, by, bz));
-            if (cur && cur.name !== 'air') {
-              repairResult = 'PASS - restored as ' + cur.name + ' after ' + Math.round((Date.now() - t0) / 1000) + 's';
-              break;
+    await sleep(30000);
+    while (bot.entity) {
+      await sleep(15000);
+      if (!bot.entity || !Vec3) break;
+      try {
+        const pos = bot.entity.position;
+        let dispatched = 0;
+        // (a) Missing blocks in bot-built structures nearby -> repair order.
+        for (const [key, blockName] of BUILT_BLOCKS) {
+          if (dispatched >= 3) break;
+          const [bx, by, bz] = key.split(',').map(Number);
+          if (Math.abs(bx - pos.x) > 18 || Math.abs(bz - pos.z) > 18) continue;
+          if (REPAIR_QUEUE.has(key)) continue;
+          const cur = bot.blockAt(new Vec3(bx, by, bz));
+          if (cur && cur.name === 'air') {
+            queueRepair(bx, by, bz, blockName, 'patrol scan by ' + name);
+            log(name, 'PROBLEM FOUND: missing', blockName, 'at', key);
+            log(name, 'DISPATCH -> Imran: repair', blockName, 'at', key);
+            dispatched++;
+          }
+        }
+        // (b) Stray floating test-material blocks near roads/spawn -> remove order.
+        if (dispatched === 0) {
+          const cx = Math.floor(pos.x);
+          const cz = Math.floor(pos.z);
+          let strayFound = 0;
+          for (let x = cx - 12; x <= cx + 12 && strayFound === 0; x++) {
+            for (let z = cz - 12; z <= cz + 12 && strayFound === 0; z++) {
+              const below = bot.blockAt(new Vec3(x, CITY_ANCHOR.y, z));
+              if (below && TEST_MATERIALS.has(below.name)) continue;
+              for (let y = CITY_ANCHOR.y + 1; y <= CITY_ANCHOR.y + 12; y++) {
+                const b = bot.blockAt(new Vec3(x, y, z));
+                if (b && TEST_MATERIALS.has(b.name)) {
+                  const key = posKey(x, y, z);
+                  if (!REMOVE_QUEUE.has(key)) {
+                    REMOVE_QUEUE.set(key, { x, y, z, name: b.name, by: name });
+                    log(name, 'PROBLEM FOUND: stray', b.name, 'at', key);
+                    log(name, 'DISPATCH -> Imran: remove stray', b.name, 'at', key);
+                    strayFound++;
+                    dispatched++;
+                  }
+                  break;
+                }
+              }
             }
           }
-          log(name, 'SELFTEST repair', repairResult);
+        }
+        // Visible dispatch in chat, at most once per 30 s (no spam).
+        if (dispatched > 0 && Date.now() - lastChatDispatch > 30000) {
+          lastChatDispatch = Date.now();
+          say('Imran, dispatch: amar elakay somossa peyechhi, coordinates log e dilam - thik kore dao.');
+        }
+      } catch (e) { /* scan is best-effort */ }
+    }
+  })();
+}
+
+function startCleanupSweep(bot, say, name) {
+  (async () => {
+    await sleep(45000); // let chunks around spawn load
+    if (!bot.entity || !Vec3) return;
+    if (!bot.game || bot.game.gameMode !== 'creative') {
+      log(name, 'CLEANUP skipped: Imran not in creative mode');
+      return;
+    }
+    try {
+      const candidates = [];
+      for (let x = CITY_ANCHOR.x - 20; x <= CITY_ANCHOR.x + 20; x++) {
+        for (let z = CITY_ANCHOR.z - 20; z <= CITY_ANCHOR.z + 20; z++) {
+          const below = bot.blockAt(new Vec3(x, CITY_ANCHOR.y, z));
+          if (below && TEST_MATERIALS.has(below.name)) continue; // column continues into ground = real building
+          const stack = [];
+          for (let y = CITY_ANCHOR.y + 1; y <= CITY_ANCHOR.y + 16; y++) {
+            const b = bot.blockAt(new Vec3(x, y, z));
+            if (b && TEST_MATERIALS.has(b.name)) stack.push({ x, y, z, name: b.name });
+          }
+          if (stack.length && stack.length <= 12) candidates.push(...stack);
         }
       }
+      if (!candidates.length) {
+        log(name, 'CLEANUP: no stray test blocks found near spawn');
+        return;
+      }
+      log(name, 'CLEANUP: removing', candidates.length, 'stray test blocks near spawn');
+      candidates.sort((a, b) => b.y - a.y);
+      const counts = {};
+      let removed = 0;
+      for (const c of candidates.slice(0, 500)) {
+        if (!bot.entity) break;
+        try {
+          REPAIR_SUPPRESS.set(posKey(c.x, c.y, c.z), Date.now());
+          BUILT_BLOCKS.delete(posKey(c.x, c.y, c.z));
+          const d = bot.entity.position.distanceTo(new Vec3(c.x, c.y, c.z));
+          if (d > 4) await walkToward(bot, { x: c.x, z: c.z }, { maxMs: 2600, stopDist: 2.2 });
+          const blk = bot.blockAt(new Vec3(c.x, c.y, c.z));
+          if (!blk || blk.name !== c.name) continue;
+          await Promise.race([
+            bot.dig(blk),
+            sleep(7000).then(() => { throw new Error('dig timeout'); }),
+          ]);
+          const after = bot.blockAt(new Vec3(c.x, c.y, c.z));
+          if (after && after.name === 'air') {
+            removed++;
+            counts[c.name] = (counts[c.name] || 0) + 1;
+          }
+        } catch (e) { /* skip this block */ }
+      }
+      log(name, 'CLEANUP DONE removed', removed, 'blocks:', JSON.stringify(counts));
+      if (removed > 0) say('Cleanup: shohr er majhkhan theke ' + removed + ' ta ultapalta block shoriye dilam.');
     } catch (e) {
-      repairResult = 'ERROR - ' + e.message;
-      log(name, 'SELFTEST repair', repairResult);
+      log(name, 'CLEANUP error:', e.message);
     }
-    log(name, 'SELFTEST DONE farm:', farmOk, 'factory:', factoryOk, 'repair:', repairResult);
-    say('Self-test shesh. Result log e ache.');
   })();
 }
 
@@ -1049,7 +1154,7 @@ function startBuilderDuty(bot, say, name) {
     try {
       say(kind + ' banano shuru korchi...');
       const ok = await buildStructure(bot, kind, say);
-      say(ok ? (kind + ' ready! Dekhe jao.') : 'Build korte parlam na (creative mode lagbe), abar try koro.');
+      say(ok ? (kind + ' ready! Dekhe jao.') : 'Build holo na - hoy creative mode nei, noy build zone er baire jete parini.');
     } catch (e) {
       log(name, 'build error:', e.message);
     } finally {
@@ -1063,10 +1168,9 @@ function aliveBehavior(name) {
   return (bot, say) => async () => {
     say(`${name} duty te achi.`);
     if (name === 'Rasel') startSetupSequence(bot, say);
-    if (role === 'police') startPoliceDuty(bot, say, name);
-    if (role === 'builder') { startBuilderDuty(bot, say, name); startSelfTest(bot, say, name); }
-    if (name === 'Imran' || name === 'Rasel') startRepairDuty(bot, say, name);
-    else watchForGrief(bot, name); // every bot reports city damage
+    if (role === 'police') { startPoliceDuty(bot, say, name); startPatrolScan(bot, say, name); }
+    if (role === 'builder') { startBuilderDuty(bot, say, name); startCleanupSweep(bot, say, name); }
+    if (name === 'Imran') startRepairDuty(bot, say, name); // role lock: Imran alone builds and repairs; police/citizens never touch blocks
     const patrolOffsets = [[14, 0], [0, 14], [-14, 0], [0, -14], [10, 10], [-10, -10], [18, -6], [-6, 18]];
     let patrolIdx = Math.floor(Math.random() * patrolOffsets.length);
     let lastDialogue = 0;
@@ -1094,6 +1198,7 @@ function aliveBehavior(name) {
           patrolIdx++;
           target = { x: CITY_ANCHOR.x + ox, z: CITY_ANCHOR.z + oz };
           maxMs = 7000;
+          log(name, 'PATROL -> point', patrolIdx, 'at', Math.round(target.x) + ',' + Math.round(target.z));
         } else if (role === 'builder') {
           target = {
             x: CITY_ANCHOR.x + (Math.random() - 0.5) * 18,
