@@ -101,6 +101,159 @@ const SETUP_COMMANDS = [
   '/gamerule doFireTick false',
 ];
 
+// ---------------- Auto-repair / anti-grief (shared, RAM-light) -------------
+// One in-memory map for the whole process: every bot watches blockUpdate
+// events; a solid block that turns to air inside the protected city radius
+// (or anywhere a bot-built structure stands) is queued, and the repair duty
+// (Imran first, Rasel as backup) puts it back a few blocks at a time.
+// Caps keep memory bounded: max 300 queued repairs, max 400 remembered
+// built blocks, max 5 placements per repair cycle, everything try/caught.
+const CITY_ANCHOR = { x: -66, y: 66, z: -40 }; // world spawn set by owner
+const CITY_PROTECT_RADIUS = 45;
+const BUILT_BLOCKS = new Map(); // "x,y,z" -> block name (bot-built only)
+const REPAIR_QUEUE = new Map(); // "x,y,z" -> {x,y,z,name,tries}
+let repairBusy = false;
+let integrityCursor = 0;
+function posKey(x, y, z) { return x + ',' + y + ',' + z; }
+function queueRepair(x, y, z, blockName, why) {
+  if (!blockName || blockName === 'air') return;
+  if (REPAIR_QUEUE.size >= 300) return;
+  const key = posKey(x, y, z);
+  if (REPAIR_QUEUE.has(key)) return;
+  REPAIR_QUEUE.set(key, { x, y, z, name: blockName, tries: 0 });
+  log('Repair', 'queued', blockName, 'at', key, '(' + why + ') queue size', REPAIR_QUEUE.size);
+}
+function rememberBuilt(x, y, z, blockName) {
+  if (BUILT_BLOCKS.size >= 400) {
+    const first = BUILT_BLOCKS.keys().next().value;
+    if (first) BUILT_BLOCKS.delete(first);
+  }
+  BUILT_BLOCKS.set(posKey(x, y, z), blockName);
+}
+function watchForGrief(bot, name) {
+  bot.on('blockUpdate', (oldBlock, newBlock) => {
+    try {
+      if (!oldBlock || !newBlock) return;
+      if (newBlock.name !== 'air') return;
+      if (!oldBlock.name || oldBlock.name === 'air') return;
+      if (oldBlock.boundingBox !== 'block') return;
+      const bp = oldBlock.position;
+      if (!bp) return;
+      const key = posKey(bp.x, bp.y, bp.z);
+      const built = BUILT_BLOCKS.get(key);
+      const dx = bp.x - CITY_ANCHOR.x;
+      const dz = bp.z - CITY_ANCHOR.z;
+      const inCity = (dx * dx + dz * dz) <= CITY_PROTECT_RADIUS * CITY_PROTECT_RADIUS
+        && bp.y >= 50 && bp.y <= 90;
+      if (!built && !inCity) return;
+      queueRepair(bp.x, bp.y, bp.z, built || oldBlock.name, built ? 'built structure damaged' : 'city block broken');
+    } catch (e) { /* watcher must never crash the bot */ }
+  });
+}
+
+// Place one block of a given type at an exact position (creative mode).
+// Finds a solid neighbour to place against; returns true on success or
+// when the right block is already there. Fully try/caught.
+async function placeBlockAt(bot, x, y, z, blockName) {
+  try {
+    if (!Vec3 || !bot.entity) return false;
+    if (!bot.game || bot.game.gameMode !== 'creative') return false;
+    const targetPos = new Vec3(x, y, z);
+    const existing = bot.blockAt(targetPos);
+    if (existing && existing.boundingBox === 'block') return existing.name === blockName;
+    const itemsByName = bot.registry ? bot.registry.itemsByName
+      : require('minecraft-data')(bot.version).itemsByName;
+    const mat = itemsByName[blockName] || itemsByName.stone_bricks;
+    if (!mat) return false;
+    if (bot.__equippedMat !== mat.id) {
+      const Item = require('prismarine-item')(bot.version);
+      await bot.creative.setInventorySlot(36, new Item(mat.id, 1, 0));
+      await sleep(120);
+      const held = bot.inventory.slots[36];
+      if (held) { try { await bot.equip(held, 'hand'); } catch (e) { /* place anyway */ } }
+      bot.__equippedMat = mat.id;
+    }
+    const faces = [[0, -1, 0], [0, 1, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]];
+    for (const [fx, fy, fz] of faces) {
+      const ref = bot.blockAt(targetPos.offset(-fx, -fy, -fz));
+      if (ref && ref.boundingBox === 'block') {
+        await bot.placeBlock(ref, new Vec3(fx, fy, fz));
+        return true;
+      }
+    }
+    return false;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function runRepairCycle(bot, say, name, manual) {
+  if (repairBusy || !bot.entity) return 0;
+  if (!bot.game || bot.game.gameMode !== 'creative') {
+    if (manual) log(name, 'repair skipped: not in creative mode');
+    return 0;
+  }
+  // Periodic integrity sweep of bot-built structures (15 blocks per pass).
+  try {
+    const keys = Array.from(BUILT_BLOCKS.keys());
+    for (let n = 0; n < 15 && keys.length; n++) {
+      integrityCursor = (integrityCursor + 1) % keys.length;
+      const key = keys[integrityCursor];
+      const [bx, by, bz] = key.split(',').map(Number);
+      const cur = bot.blockAt(new Vec3(bx, by, bz));
+      if (cur && cur.name === 'air') queueRepair(bx, by, bz, BUILT_BLOCKS.get(key), 'integrity check');
+    }
+  } catch (e) { /* sweep is best-effort */ }
+  if (!REPAIR_QUEUE.size) return 0;
+  repairBusy = true;
+  let fixed = 0;
+  try {
+    const batch = Array.from(REPAIR_QUEUE.values()).slice(0, 5);
+    for (const job of batch) {
+      const ok = await placeBlockAt(bot, job.x, job.y, job.z, job.name);
+      const key = posKey(job.x, job.y, job.z);
+      if (ok) { REPAIR_QUEUE.delete(key); fixed++; }
+      else {
+        job.tries++;
+        if (job.tries >= 3) REPAIR_QUEUE.delete(key);
+      }
+      await sleep(200);
+    }
+  } catch (e) {
+    log(name, 'repair cycle error:', e.message);
+  } finally {
+    repairBusy = false;
+  }
+  if (fixed > 0) {
+    log(name, 'auto-repaired', fixed, 'block(s); queue left', REPAIR_QUEUE.size);
+    if (say) say('Auto-repair: ' + fixed + ' ta block thik kore dilam.');
+  }
+  return fixed;
+}
+
+function startRepairDuty(bot, say, name) {
+  watchForGrief(bot, name);
+  bot.on('chat', async (username, message) => {
+    try {
+      if (!username || ALL_SET.has(username)) return;
+      if (String(message).trim().toLowerCase() !== '!repair') return;
+      // Imran reports; Rasel stays silent when Imran is also online.
+      if (name === 'Rasel' && BOT_NAMES.includes('Imran')) return;
+      const fixed = await runRepairCycle(bot, say, name, true);
+      say(fixed > 0 ? 'Repair shesh!' : (REPAIR_QUEUE.size
+        ? 'Repair queue te ' + REPAIR_QUEUE.size + ' ta block ache, ektu por abar try korbo.'
+        : 'Kono khoti chokhe poreni, shob thik ache.'));
+    } catch (e) { log(name, 'repair command error:', e.message); }
+  });
+  (async () => {
+    while (bot.entity) {
+      await sleep(25000);
+      if (!bot.entity) break;
+      try { await runRepairCycle(bot, null, name, false); } catch (e) { /* next cycle */ }
+    }
+  })();
+}
+
 const LINES = [
   'Boss City ta kintu darun hoyeche!',
   'Keu market e jaccho naki?',
@@ -672,61 +825,100 @@ function startPoliceDuty(bot, say, name) {
   })();
 }
 
-async function buildStructure(bot, kind) {
+// Build plans in local coords: u = right, v = forward, h = height above
+// the ground of that column. Solid placeable blocks only, so placement is
+// reliable; every plan is capped (<= 90 blocks) - no big or endless loops.
+function buildCellsFor(kind) {
+  const cells = [];
+  const add = (u, v, h, block) => cells.push({ u, v, h, block });
+  if (kind === 'pillar') {
+    for (let h = 0; h < 3; h++) add(0, 0, h, 'stone_bricks');
+  } else if (kind === 'wall') {
+    for (let h = 0; h < 2; h++) for (let u = -1; u <= 1; u++) add(u, 0, h, 'stone_bricks');
+  } else if (kind === 'house') {
+    for (let h = 0; h < 3; h++) {
+      for (let u = -2; u <= 2; u++) for (let v = 0; v <= 4; v++) {
+        const edge = (u === -2 || u === 2 || v === 0 || v === 4);
+        if (!edge) continue;
+        if (v === 0 && u === 0 && h < 2) continue; // door gap
+        if (h === 1 && v === 2 && (u === -2 || u === 2)) { add(u, v, h, 'glass'); continue; }
+        add(u, v, h, 'oak_planks');
+      }
+    }
+    for (let u = -2; u <= 2; u++) for (let v = 0; v <= 4; v++) add(u, v, 3, 'stone_bricks'); // roof
+  } else if (kind === 'farm') {
+    for (let u = -3; u <= 3; u++) for (let v = 0; v <= 4; v++) {
+      const edge = (u === -3 || u === 3 || v === 0 || v === 4);
+      add(u, v, 0, edge ? 'stone_bricks' : 'dirt');
+    }
+    for (let u = -2; u <= 2; u++) for (let v = 1; v <= 3; v++) {
+      add(u, v, 1, ((u + v) % 2 === 0) ? 'pumpkin' : 'melon'); // crop rows (visual)
+    }
+    add(-3, 0, 1, 'oak_fence'); add(3, 0, 1, 'oak_fence');
+    add(-3, 4, 1, 'oak_fence'); add(3, 4, 1, 'oak_fence');
+  } else if (kind === 'factory' || kind === 'workshop') {
+    for (let h = 0; h < 3; h++) {
+      for (let u = -2; u <= 2; u++) for (let v = 0; v <= 3; v++) {
+        const edge = (u === -2 || u === 2 || v === 0 || v === 3);
+        if (!edge) continue;
+        const corner = (u === -2 || u === 2) && (v === 0 || v === 3);
+        if (v === 0 && u === 0 && h < 2) continue; // door gap
+        if (corner) { add(u, v, h, 'iron_block'); continue; }
+        if (h === 2 && (v === 0 || v === 3) && (u === -1 || u === 1)) { add(u, v, h, 'glass'); continue; }
+        add(u, v, h, 'stone_bricks');
+      }
+    }
+    for (let u = -2; u <= 2; u++) for (let v = 0; v <= 3; v++) add(u, v, 3, 'stone_bricks'); // roof
+    add(2, 3, 4, 'bricks'); add(2, 3, 5, 'bricks'); // chimney
+    add(-1, 1, 0, 'furnace'); add(1, 2, 0, 'crafting_table'); // workshop interior
+  }
+  return cells.slice(0, 90);
+}
+
+async function buildStructure(bot, kind, say) {
   if (!Vec3) return false;
   if (!bot.game || bot.game.gameMode !== 'creative') {
     log('Imran', 'build skipped: not in creative mode');
     return false;
   }
-  const Item = require('prismarine-item')(bot.version);
-  const itemsByName = bot.registry ? bot.registry.itemsByName
-    : require('minecraft-data')(bot.version).itemsByName;
-  const mat = itemsByName.stone_bricks || itemsByName.oak_planks;
-  if (!mat) return false;
-  await bot.creative.setInventorySlot(36, new Item(mat.id, 1, 0));
-  await sleep(300);
-  const held = bot.inventory.slots[36];
-  if (held) { try { await bot.equip(held, 'hand'); } catch (e) { /* place anyway */ } }
+  const plan = buildCellsFor(kind);
+  if (!plan.length) return false;
   const yaw = bot.entity.yaw;
   const fx = -Math.sin(yaw);
   const fz = -Math.cos(yaw);
   const px = -fz;
   const pz = fx;
   const origin = bot.entity.position;
-  const frontX = Math.floor(origin.x + fx * 2);
-  const frontZ = Math.floor(origin.z + fz * 2);
-  let groundY = null;
-  for (let y = Math.floor(origin.y) + 1; y >= Math.floor(origin.y) - 6; y--) {
-    const b = bot.blockAt(new Vec3(frontX, y, frontZ));
-    if (b && b.boundingBox === 'block') { groundY = y; break; }
-  }
-  if (groundY === null) groundY = Math.floor(origin.y) - 1;
-  const baseY = groundY + 1;
-  const cells = [];
-  if (kind === 'pillar') {
-    for (let h = 0; h < 3; h++) cells.push([frontX, baseY + h, frontZ]);
-  } else {
-    for (let h = 0; h < 2; h++) {
-      for (let w = -1; w <= 1; w++) {
-        cells.push([frontX + Math.round(px * w), baseY + h, frontZ + Math.round(pz * w)]);
-      }
+  const frontDist = kind === 'wall' || kind === 'pillar' ? 2 : 4;
+  const centerX = Math.floor(origin.x + fx * frontDist);
+  const centerZ = Math.floor(origin.z + fz * frontDist);
+  // Resolve each cell to world coords with its own column ground height.
+  const resolved = [];
+  for (const c of plan) {
+    const wx = centerX + Math.round(px * c.u + fx * c.v);
+    const wz = centerZ + Math.round(pz * c.u + fz * c.v);
+    let groundY = null;
+    for (let y = Math.floor(origin.y) + 2; y >= Math.floor(origin.y) - 6; y--) {
+      const b = bot.blockAt(new Vec3(wx, y, wz));
+      if (b && b.boundingBox === 'block') { groundY = y; break; }
     }
+    if (groundY === null) continue;
+    resolved.push({ x: wx, y: groundY + 1 + c.h, z: wz, block: c.block, h: c.h });
   }
-  cells.sort((a, b) => a[1] - b[1]);
+  resolved.sort((a, b) => a.h - b.h);
   let placed = 0;
-  for (const [x, y, z] of cells) {
-    const targetPos = new Vec3(x, y, z);
-    const existing = bot.blockAt(targetPos);
-    if (existing && existing.boundingBox === 'block') { placed++; continue; }
-    const ref = bot.blockAt(targetPos.offset(0, -1, 0));
-    if (!ref || ref.boundingBox !== 'block') continue;
+  for (const cell of resolved) {
     try {
-      await bot.placeBlock(ref, new Vec3(0, 1, 0));
-      placed++;
-    } catch (e) { /* skip this cell */ }
-    await sleep(250);
+      const ok = await placeBlockAt(bot, cell.x, cell.y, cell.z, cell.block);
+      if (ok) {
+        placed++;
+        rememberBuilt(cell.x, cell.y, cell.z, cell.block);
+        if (say && placed % 25 === 0) say('Build cholche... ' + placed + ' block bosano hoyeche.');
+      }
+    } catch (e) { /* skip this cell, keep building */ }
+    await sleep(200);
   }
-  log('Imran', 'build', kind, 'placed', placed, 'blocks');
+  log('Imran', 'build', kind, 'placed', placed, 'of', resolved.length, 'blocks');
   return placed > 0;
 }
 
@@ -737,16 +929,21 @@ function startBuilderDuty(bot, say, name) {
     if (!username || ALL_SET.has(username)) return;
     const m = String(message).trim().toLowerCase();
     if (!m.startsWith('!build')) return;
-    const kind = m.includes('pillar') ? 'pillar' : (m.includes('wall') ? 'wall' : null);
-    if (!kind) { say('Build korte !build wall ba !build pillar lekho.'); return; }
+    let kind = null;
+    if (m.includes('factory') || m.includes('workshop')) kind = 'factory';
+    else if (m.includes('farm')) kind = 'farm';
+    else if (m.includes('house')) kind = 'house';
+    else if (m.includes('pillar')) kind = 'pillar';
+    else if (m.includes('wall')) kind = 'wall';
+    if (!kind) { say('Build korte lekho: !build farm / !build factory / !build house / !build wall / !build pillar'); return; }
     const now = Date.now();
-    if (building || now - lastBuild < 20000) return;
+    if (building || now - lastBuild < 20000) { say('Ekta build cholche, ektu wait koro.'); return; }
     building = true;
     lastBuild = now;
     try {
-      const ok = await buildStructure(bot, kind);
-      say(ok ? (kind === 'wall' ? 'Wall baniye dilam!' : 'Pillar baniye dilam!')
-             : 'Build korte parlam na, abar try koro.');
+      say(kind + ' banano shuru korchi...');
+      const ok = await buildStructure(bot, kind, say);
+      say(ok ? (kind + ' ready! Dekhe jao.') : 'Build korte parlam na (creative mode lagbe), abar try koro.');
     } catch (e) {
       log(name, 'build error:', e.message);
     } finally {
@@ -762,21 +959,53 @@ function aliveBehavior(name) {
     if (name === 'Rasel') startSetupSequence(bot, say);
     if (role === 'police') startPoliceDuty(bot, say, name);
     if (role === 'builder') startBuilderDuty(bot, say, name);
+    if (name === 'Imran' || name === 'Rasel') startRepairDuty(bot, say, name);
+    else watchForGrief(bot, name); // every bot reports city damage
+    const patrolOffsets = [[14, 0], [0, 14], [-14, 0], [0, -14], [10, 10], [-10, -10], [18, -6], [-6, 18]];
+    let patrolIdx = Math.floor(Math.random() * patrolOffsets.length);
+    let lastDialogue = 0;
     while (bot.entity) {
-      await sleep(10000 + Math.random() * 10000);
+      await sleep(10000 + Math.random() * 8000);
       if (!bot.entity) break;
       try {
+        // Glance at a nearby player now and then.
         const players = Object.values(bot.players)
           .filter((p) => p && p.entity && !ALL_SET.has(p.username));
         if (players.length && Math.random() < 0.45) {
           const p = players[Math.floor(Math.random() * players.length)];
           await bot.lookAt(p.entity.position.offset(0, 1.6, 0)).catch(() => {});
-          await sleep(1500);
+          await sleep(1200);
         }
         if (!bot.entity) break;
-        const anchor = bot.entity.position;
-        const t = anchor.offset((Math.random() - 0.5) * 6, 0, (Math.random() - 0.5) * 6);
-        await walkToward(bot, t, { maxMs: 2200, stopDist: 0.8 });
+        // Role-based movement target: police patrol the streets around the
+        // city anchor, citizens wander the city/farm/factory area, the
+        // builder stays near the build zone.
+        let target;
+        let maxMs = 3500;
+        if (role === 'police') {
+          const [ox, oz] = patrolOffsets[patrolIdx % patrolOffsets.length];
+          patrolIdx++;
+          target = { x: CITY_ANCHOR.x + ox, z: CITY_ANCHOR.z + oz };
+          maxMs = 7000;
+        } else if (role === 'builder') {
+          target = {
+            x: CITY_ANCHOR.x + (Math.random() - 0.5) * 18,
+            z: CITY_ANCHOR.z + (Math.random() - 0.5) * 18,
+          };
+        } else {
+          target = {
+            x: CITY_ANCHOR.x + (Math.random() - 0.5) * 28,
+            z: CITY_ANCHOR.z + (Math.random() - 0.5) * 28,
+          };
+        }
+        await walkToward(bot, target, { maxMs, stopDist: 1.6 });
+        // Occasional role-play line (at most ~once a minute per bot).
+        const now = Date.now();
+        if (now - lastDialogue > 65000 && Math.random() < 0.35) {
+          lastDialogue = now;
+          if (role === 'builder') say('Farm ba factory banate chaile !build farm / !build factory lekho. Khoti hole !repair lekho, thik hoye jabe.');
+          else if (role === 'citizen') say(LINES[Math.floor(Math.random() * LINES.length)]);
+        }
       } catch (e) { /* next cycle */ }
     }
   };
