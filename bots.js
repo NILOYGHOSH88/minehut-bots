@@ -116,6 +116,15 @@ const REMOVE_BLACKLIST = new Set(); // posKeys that resisted removal - treated a
 const GHOST_COUNT = new Map(); // posKey -> times the builder found air where police reported a block (stale police world view)
 const BUILT_BLOCKS = new Map(); // "x,y,z" -> block name (bot-built only)
 const REPAIR_QUEUE = new Map(); // "x,y,z" -> {x,y,z,name,tries}
+// Iron farm: Imran builds the housing unit, then Rasel (OP) populates it
+// with /summon commands. buildStructure fills IRONFARM_SITE with absolute
+// {x,y,z} coords once an ironfarm build verifies; populate runs once per
+// boot. BOT_CHAT maps a bot name to that instance's queued say() and is
+// refreshed on every (re)connect inside createKeeper.
+const IRONFARM_SITE = { villager: null, zombie: null };
+let ironfarmPopulated = false;
+let ironfarmAutoTriggered = false; // IRONFARM_ONCE env gate: at most one auto build per process run
+const BOT_CHAT = {}; // bot name -> say()
 let repairBusy = false;
 let integrityCursor = 0;
 function posKey(x, y, z) { return x + ',' + y + ',' + z; }
@@ -533,6 +542,7 @@ function createKeeper(name, onSpawn) {
       }
     }, 450);
     const say = (m) => queue.push(m);
+    BOT_CHAT[name] = say; // let other bots (e.g. Rasel for ironfarm populate) speak via the live instance
 
     // --- AuthMe handling (works whether or not AuthMe is installed) ---
     let authActionDone = false;
@@ -1086,6 +1096,34 @@ function buildCellsFor(kind) {
     add(-1, 1, 1, 'hopper'); // feed hopper over the furnace
     add(1, 1, 0, 'piston'); // press unit
     add(-1, 1, 2, 'redstone_lamp'); add(1, 2, 2, 'redstone_lamp'); // ceiling lamps
+  } else if (kind === 'ironfarm') {
+    // Iron farm housing unit: a 5x4 villager house (3 beds + 3 workstations
+    // inside) with a glass sight window at eye level on the front wall, and
+    // a 1x1 glass zombie cage a few open blocks in front of it. Villagers
+    // see the zombie through the glass and panic-spawn iron golems; the
+    // zombie can never reach them. The open gap (local v 4..6) keeps the
+    // sight line clear. Absolute site coords for the /summon populate step
+    // are recorded in buildStructureInner (local villager (0,1), zombie (0,8)).
+    for (let h = 0; h < 2; h++) {
+      for (let u = -2; u <= 2; u++) for (let v = 0; v <= 3; v++) {
+        const edge = (u === -2 || u === 2 || v === 0 || v === 3);
+        if (!edge) continue;
+        if (h === 1 && v === 3 && u >= -1 && u <= 1) { add(u, v, h, 'glass'); continue; } // sight window
+        add(u, v, h, 'stone_bricks');
+      }
+    }
+    for (let u = -2; u <= 2; u++) for (let v = 0; v <= 3; v++) add(u, v, 2, 'oak_planks'); // roof
+    add(-1, 1, 0, 'white_bed'); add(0, 1, 0, 'white_bed'); add(1, 1, 0, 'white_bed'); // beds
+    add(-1, 2, 0, 'composter'); add(0, 2, 0, 'lectern'); add(1, 2, 0, 'blast_furnace'); // workstations
+    // Zombie cage: glass ring around local (0, 8), 2 high + glass roof.
+    for (let h = 0; h < 2; h++) {
+      for (let u = -1; u <= 1; u++) for (let v = 7; v <= 9; v++) {
+        if (u === 0 && v === 8) continue; // cage interior
+        add(u, v, h, 'glass');
+      }
+    }
+    for (let u = -1; u <= 1; u++) for (let v = 7; v <= 9; v++) add(u, v, 2, 'glass'); // cage roof
+    add(-3, 2, 0, 'torch'); add(3, 6, 0, 'torch'); // spawn-proofing lights
   }
   return cells.slice(0, 90);
 }
@@ -1111,10 +1149,52 @@ async function buildStructure(bot, kind, say) {
       if (present < result.cells.length * 0.6) {
         log('Imran', 'build', kind, 'LOW completion - likely reach/mode problem, not silently ok');
       }
+      // Iron farm verified: publish the site, announce, and let Rasel
+      // populate it with villagers + the caged zombie.
+      if (kind === 'ironfarm' && result.site && result.site.villager && result.site.zombie
+          && present >= result.cells.length * 0.6) {
+        IRONFARM_SITE.villager = result.site.villager;
+        IRONFARM_SITE.zombie = result.site.zombie;
+        if (say) say('Iron farm ready - Rasel, villagers pathao!');
+        populateIronFarm();
+      }
       return present > 0;
     }
     return !!result;
   } finally { bot.__busyBuild = false; }
+}
+
+// After a verified ironfarm build, Rasel (OP) populates it from chat:
+// 3 villagers inside the house (slight offsets so they do not stack) and
+// 1 persistent named zombie inside the glass cage, ~2 s apart. Runs only
+// once per boot per completed build; if the site is unknown or Rasel is
+// offline it does nothing.
+async function populateIronFarm() {
+  if (ironfarmPopulated) return;
+  const v = IRONFARM_SITE.villager;
+  const z = IRONFARM_SITE.zombie;
+  if (!v || !z) return;
+  const raselSay = BOT_CHAT.Rasel;
+  if (!raselSay) {
+    log('Imran', 'ironfarm populate skipped: Rasel not online');
+    return;
+  }
+  ironfarmPopulated = true;
+  const spots = [
+    [v.x, v.y, v.z],
+    [v.x + 0.7, v.y, v.z + 0.3],
+    [v.x - 0.7, v.y, v.z + 0.3],
+  ];
+  try {
+    for (const [sx, sy, sz] of spots) {
+      raselSay(`/summon villager ${sx} ${sy} ${sz}`);
+      await sleep(2000);
+    }
+    raselSay(`/summon zombie ${z.x} ${z.y} ${z.z} {PersistenceRequired:1b,CustomName:'{"text":"FarmZombie"}',CustomNameVisible:0b}`);
+    log('Imran', 'ironfarm populate: summoned 3 villagers + 1 zombie at villager', posKey(v.x, v.y, v.z), 'zombie', posKey(z.x, z.y, z.z));
+  } catch (e) {
+    log('Imran', 'ironfarm populate error:', e.message);
+  }
 }
 
 async function buildStructureInner(bot, kind, say) {
@@ -1161,6 +1241,21 @@ async function buildStructureInner(bot, kind, say) {
     if (groundY === null) continue;
     resolved.push({ x: wx, y: groundY + 1 + c.h, z: wz, block: c.block, h: c.h, v: c.v });
   }
+  // Iron farm: resolve the two summon spots to absolute floor coords using
+  // the same local->world transform and ground scan as the cells above.
+  let site = null;
+  if (kind === 'ironfarm') {
+    const toWorldFloor = (u, v) => {
+      const wx = centerX + Math.round(px * u + fx * v);
+      const wz = centerZ + Math.round(pz * u + fz * v);
+      for (let y = Math.floor(origin.y) + 2; y >= Math.floor(origin.y) - 6; y--) {
+        const b = bot.blockAt(new Vec3(wx, y, wz));
+        if (b && b.boundingBox === 'block') return { x: wx, y: y + 1, z: wz };
+      }
+      return null;
+    };
+    site = { villager: toWorldFloor(0, 1), zombie: toWorldFloor(0, 8) };
+  }
   // Place row by row (local v = depth row): walk close to each row first,
   // because the server rejects placements beyond reach (~5 blocks).
   const rows = new Map();
@@ -1200,7 +1295,7 @@ async function buildStructureInner(bot, kind, say) {
     } catch (e) { log('Imran', 'lever activation failed:', e.message); }
   }
   log('Imran', 'build', kind, 'placed', placed, 'of', resolved.length, 'blocks');
-  return { placed, cells: resolved };
+  return { placed, cells: resolved, site };
 }
 
 const TEST_MATERIALS = new Set(['stone_bricks', 'oak_planks', 'pumpkin', 'melon',
@@ -1343,7 +1438,8 @@ function startBuilderDuty(bot, say, name) {
     const m = String(message).trim().toLowerCase();
     if (!m.includes('!build')) return;
     let kind = null;
-    if (m.includes('machine')) kind = 'machine';
+    if (m.includes('ironfarm')) kind = 'ironfarm'; // before 'farm': "ironfarm" contains "farm"
+    else if (m.includes('machine')) kind = 'machine';
     else if (m.includes('lamp') || m.includes('light')) kind = 'lamp';
     else if (m.includes('factory') || m.includes('workshop')) kind = 'factory';
     else if (m.includes('farm')) kind = 'farm';
@@ -1351,7 +1447,7 @@ function startBuilderDuty(bot, say, name) {
     else if (m.includes('tower')) kind = 'tower';
     else if (m.includes('pillar')) kind = 'pillar';
     else if (m.includes('wall')) kind = 'wall';
-    if (!kind) { say('Build korte lekho: !build farm / !build factory / !build machine / !build house / !build tower / !build lamp / !build wall / !build pillar'); return; }
+    if (!kind) { say('Build korte lekho: !build farm / !build factory / !build machine / !build house / !build tower / !build lamp / !build wall / !build pillar / !build ironfarm'); return; }
     const now = Date.now();
     if (building || now - lastBuild < 20000) { say('Ekta build cholche, ektu wait koro.'); return; }
     building = true;
@@ -1368,6 +1464,29 @@ function startBuilderDuty(bot, say, name) {
   });
 }
 
+// One-time, env-gated auto build: with IRONFARM_ONCE=1, Imran builds the
+// iron farm himself once per process run, ~70 s after spawn (same settle
+// pattern as the cleanup sweep), through the exact same buildStructure
+// entry point as the !build ironfarm chat command - so the post-build
+// verify and the Rasel populate step happen identically. Without the env
+// var this returns immediately and nothing changes.
+function startIronFarmAutoTrigger(bot, say, name) {
+  if (process.env.IRONFARM_ONCE !== '1') return;
+  (async () => {
+    await sleep(70000); // let spawn settle and chunks load
+    if (ironfarmAutoTriggered) return;
+    if (!bot.entity) return;
+    if (bot.__busyBuild) return; // a build is already in progress - skip silently
+    ironfarmAutoTriggered = true;
+    log(name, 'ironfarm auto-trigger (IRONFARM_ONCE) - building now');
+    try {
+      await buildStructure(bot, 'ironfarm', say);
+    } catch (e) {
+      log(name, 'ironfarm auto-trigger error:', e.message);
+    }
+  })();
+}
+
 function aliveBehavior(name) {
   const role = ROLE_OF[name] || 'citizen';
   return (bot, say) => async () => {
@@ -1376,6 +1495,7 @@ function aliveBehavior(name) {
     if (role === 'police') { startPoliceDuty(bot, say, name); startPatrolScan(bot, say, name); }
     if (role === 'builder') { startBuilderDuty(bot, say, name); startCleanupSweep(bot, say, name); }
     if (name === 'Imran') startRepairDuty(bot, say, name); // role lock: Imran alone builds and repairs; police/citizens never touch blocks
+    if (name === 'Imran') startIronFarmAutoTrigger(bot, say, name); // no-op unless IRONFARM_ONCE=1
     const patrolOffsets = [[14, 0], [0, 14], [-14, 0], [0, -14], [10, 10], [-10, -10], [18, -6], [-6, 18]];
     let patrolIdx = Math.floor(Math.random() * patrolOffsets.length);
     let lastDialogue = 0;
