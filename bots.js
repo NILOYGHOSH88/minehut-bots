@@ -1124,6 +1124,27 @@ function buildCellsFor(kind) {
     }
     for (let u = -1; u <= 1; u++) for (let v = 7; v <= 9; v++) add(u, v, 2, 'glass'); // cage roof
     add(-3, 2, 0, 'torch'); add(3, 6, 0, 'torch'); // spawn-proofing lights
+  } else if (kind === 'bunker') {
+    // Fortified war bunker (surface stronghold): deepslate-tile floor,
+    // deepslate-brick walls with obsidian corners, solid roof, an iron
+    // door flanked by sticky pistons, and an armory inside (crafting
+    // table, anvil, chest, armor stand, lever-lit redstone lamp).
+    for (let u = -2; u <= 1; u++) for (let v = 0; v <= 3; v++) add(u, v, 0, 'deepslate_tiles'); // floor 4x4
+    for (let h = 1; h <= 2; h++) {
+      for (let u = -2; u <= 1; u++) for (let v = 0; v <= 3; v++) {
+        const edge = (u === -2 || u === 1 || v === 0 || v === 3);
+        if (!edge) continue;
+        if (v === 0 && u === 0) continue; // doorway gap
+        const corner = (u === -2 || u === 1) && (v === 0 || v === 3);
+        add(u, v, h, corner ? 'obsidian' : 'deepslate_bricks');
+      }
+    }
+    for (let u = -2; u <= 1; u++) for (let v = 0; v <= 3; v++) add(u, v, 3, 'deepslate_bricks'); // roof
+    add(0, 0, 1, 'iron_door'); // doorway (bottom half)
+    add(-1, -1, 1, 'sticky_piston'); add(1, -1, 1, 'sticky_piston'); // piston door machinery, outside front wall
+    add(0, 1, 2, 'redstone_lamp'); add(1, 1, 2, 'lever'); // ceiling lamp + switch (activated after build)
+    add(-1, 1, 1, 'crafting_table'); add(0, 1, 1, 'anvil'); // armory
+    add(-1, 2, 1, 'chest'); add(0, 2, 1, 'armor_stand');
   }
   return cells.slice(0, 90);
 }
@@ -1146,6 +1167,11 @@ async function buildStructure(bot, kind, say) {
         } catch (e) { /* count as missing */ }
       }
       log('Imran', 'build', kind, 'verified:', present, 'of', result.cells.length, 'blocks present in world');
+      try {
+        const xs = result.cells.map((c) => c.x), zs = result.cells.map((c) => c.z), ys = result.cells.map((c) => c.y);
+        log('Imran', 'build', kind, 'site: x', Math.min(...xs), '..', Math.max(...xs),
+          '| y', Math.min(...ys), '..', Math.max(...ys), '| z', Math.min(...zs), '..', Math.max(...zs));
+      } catch (e) { /* bounds are informational */ }
       if (present < result.cells.length * 0.6) {
         log('Imran', 'build', kind, 'LOW completion - likely reach/mode problem, not silently ok');
       }
@@ -1438,7 +1464,8 @@ function startBuilderDuty(bot, say, name) {
     const m = String(message).trim().toLowerCase();
     if (!m.includes('!build')) return;
     let kind = null;
-    if (m.includes('ironfarm')) kind = 'ironfarm'; // before 'farm': "ironfarm" contains "farm"
+    if (m.includes('bunker')) kind = 'bunker';
+    else if (m.includes('ironfarm')) kind = 'ironfarm'; // before 'farm': "ironfarm" contains "farm"
     else if (m.includes('machine')) kind = 'machine';
     else if (m.includes('lamp') || m.includes('light')) kind = 'lamp';
     else if (m.includes('factory') || m.includes('workshop')) kind = 'factory';
@@ -1447,7 +1474,7 @@ function startBuilderDuty(bot, say, name) {
     else if (m.includes('tower')) kind = 'tower';
     else if (m.includes('pillar')) kind = 'pillar';
     else if (m.includes('wall')) kind = 'wall';
-    if (!kind) { say('Build korte lekho: !build farm / !build factory / !build machine / !build house / !build tower / !build lamp / !build wall / !build pillar / !build ironfarm'); return; }
+    if (!kind) { say('Build korte lekho: !build farm / !build factory / !build machine / !build house / !build tower / !build lamp / !build wall / !build pillar / !build ironfarm / !build bunker'); return; }
     const now = Date.now();
     if (building || now - lastBuild < 20000) { say('Ekta build cholche, ektu wait koro.'); return; }
     building = true;
@@ -1487,6 +1514,36 @@ function startIronFarmAutoTrigger(bot, say, name) {
   })();
 }
 
+// One-time, env-gated build queue: with BOT_BUILD_ONCE="bunker,tower"
+// Imran builds each listed kind once per process run, in order, starting
+// ~100 s after spawn and waiting whenever another build is in progress.
+// The env vars must be removed after the builds verify, or the next
+// restart would build duplicates.
+const BUILD_ONCE_KINDS = (process.env.BOT_BUILD_ONCE || '')
+  .split(',').map((k) => k.trim().toLowerCase()).filter(Boolean);
+let buildOnceDone = false;
+function startBuildOnceTrigger(bot, say, name) {
+  if (!BUILD_ONCE_KINDS.length) return;
+  (async () => {
+    await sleep(100000);
+    if (buildOnceDone) return;
+    buildOnceDone = true;
+    for (const kind of BUILD_ONCE_KINDS) {
+      try {
+        // Wait out any build already running (iron farm goes first).
+        for (let w = 0; w < 30 && bot.__busyBuild; w++) await sleep(20000);
+        if (!bot.entity) return;
+        log(name, 'build-once trigger - building', kind, 'now');
+        await buildStructure(bot, kind, say);
+      } catch (e) {
+        log(name, 'build-once error for', kind, ':', e.message);
+      }
+      await sleep(5000);
+    }
+    log(name, 'build-once queue finished:', BUILD_ONCE_KINDS.join(','));
+  })();
+}
+
 function aliveBehavior(name) {
   const role = ROLE_OF[name] || 'citizen';
   return (bot, say) => async () => {
@@ -1496,6 +1553,7 @@ function aliveBehavior(name) {
     if (role === 'builder') { startBuilderDuty(bot, say, name); startCleanupSweep(bot, say, name); }
     if (name === 'Imran') startRepairDuty(bot, say, name); // role lock: Imran alone builds and repairs; police/citizens never touch blocks
     if (name === 'Imran') startIronFarmAutoTrigger(bot, say, name); // no-op unless IRONFARM_ONCE=1
+    if (name === 'Imran') startBuildOnceTrigger(bot, say, name); // no-op unless BOT_BUILD_ONCE is set
     const patrolOffsets = [[14, 0], [0, 14], [-14, 0], [0, -14], [10, 10], [-10, -10], [18, -6], [-6, 18]];
     let patrolIdx = Math.floor(Math.random() * patrolOffsets.length);
     let lastDialogue = 0;
