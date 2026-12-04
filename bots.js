@@ -107,6 +107,13 @@ function createKeeper(name, onSpawn) {
     });
     if (!LIGHT) bot.loadPlugin(pathfinder);
 
+    // --- spawn watchdog: if no spawn within 30 s, force a fresh retry ---
+    const spawnTimer = setTimeout(() => {
+      log(name, 'spawn timeout (30 s), forcing reconnect');
+      backoff = 15000;
+      try { bot.end(); } catch (e) { /* already closed */ }
+    }, 30000);
+
     // --- chat queue, drained every 450ms ---
     const queue = [];
     const drainer = setInterval(() => {
@@ -137,14 +144,20 @@ function createKeeper(name, onSpawn) {
     });
 
     bot.once('spawn', () => {
+      clearTimeout(spawnTimer);
       backoff = 15000; // reset on success
       log(name, 'SPAWN OK at', bot.entity.position.toString());
       onSpawn(bot, say).catch((e) => log(name, 'behavior error:', e.message));
     });
     bot.on('login', () => log(name, 'LOGIN OK'));
-    bot.on('kicked', (r) => log(name, 'kicked:', String(r).slice(0, 300)));
+    bot.on('kicked', (r) => {
+      let s;
+      try { s = JSON.stringify(r); } catch (e) { s = String(r); }
+      log(name, 'kicked (full reason):', s);
+    });
     bot.on('error', (e) => log(name, 'error:', e.message));
     bot.on('end', (reason) => {
+      clearTimeout(spawnTimer);
       clearInterval(drainer);
       if (stopped) return;
       log(name, 'disconnected (', String(reason), '), reconnecting in', Math.round(backoff / 1000), 's');
