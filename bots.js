@@ -147,7 +147,13 @@ function createKeeper(name, onSpawn) {
       clearTimeout(spawnTimer);
       backoff = 15000; // reset on success
       log(name, 'SPAWN OK at', bot.entity.position.toString());
-      onSpawn(bot, say).catch((e) => log(name, 'behavior error:', e.message));
+      try {
+        const started = onSpawn(bot, say);
+        const running = typeof started === 'function' ? started() : started;
+        Promise.resolve(running).catch((e) => log(name, 'behavior error:', e.message));
+      } catch (e) {
+        log(name, 'behavior error:', e.message);
+      }
     });
     bot.on('login', () => log(name, 'LOGIN OK'));
     bot.on('kicked', (r) => {
