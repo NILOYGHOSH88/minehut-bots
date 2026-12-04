@@ -2674,6 +2674,13 @@ function startDecorTrigger(bot, say, name) {
   if (process.env.DECOR !== '1') return;
   (async () => {
     await sleep(120000);
+    // Patch 32 - if a FULL_FIX run shares this boot, wait for it to finish
+    // first: both routines drive Imran's teleports and Rasel's queue.
+    if (process.env.FULL_FIX === '1') {
+      let w = 0;
+      while (!fullFixDone && w < 1500000) { await sleep(20000); w += 20000; }
+      log(name, 'decor: fullfix finished (or timed out) - starting decor');
+    }
     if (decorDone || !bot.entity) return;
     decorDone = true;
     log(name, 'decor trigger (DECOR) - running');
