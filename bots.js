@@ -69,18 +69,42 @@ function botResting(name) {
   const cycle = 4 * 3600 * 1000, rest = 20 * 60 * 1000;
   return ((Date.now() + idx * 40 * 60 * 1000) % cycle) < rest;
 }
-function sentinelName() { return ALL_BOT_NAMES[Math.floor(Date.now() / 3600000) % ALL_BOT_NAMES.length]; }
+function sentinelAt(hourOffset) {
+  const h = Math.floor(Date.now() / 3600000) + (hourOffset || 0);
+  for (let k = 0; k < ALL_BOT_NAMES.length; k++) {
+    const n = ALL_BOT_NAMES[(h + k) % ALL_BOT_NAMES.length];
+    if (!botResting(n)) return n;
+  }
+  return ALL_BOT_NAMES[h % ALL_BOT_NAMES.length];
+}
+function sentinelName() { return sentinelAt(0); }
+// Patch 27 - sentinel handover overlap: the incoming sentinel may pre-join
+// during the last 60 s of the hour, and the outgoing sentinel stays up to
+// 120 s into the new hour until the incoming one is actually live, so bot
+// coverage never drops to zero at a shift change.
+function sentinelAllowed(name) {
+  if (name === sentinelName()) return true;
+  const intoHour = Date.now() % 3600000;
+  if (intoHour >= 3540000 && name === sentinelAt(1)) return true;
+  if (intoHour <= 120000 && name === sentinelAt(-1) && !LIVE_BOTS[sentinelName()]) return true;
+  return false;
+}
 function botAllowedOnline(name) {
   if (SAFETY_OFF) return true;
-  if (inQuietHours()) return false;
-  if (!SAFETY.gateOpen) return false;
   if (botResting(name)) return false;
-  if (!SAFETY.bossOnline && name !== sentinelName()) return false;
+  // Patch 28 - KEEPER mode (owner order 2026-12-04 22:22 - "never let the
+  // server sleep" - supersedes the 16:55 presence-gate/quiet-hours rules):
+  // while no real player is in, or during quiet hours, ONE rotating keeper
+  // bot (hourly rotation, overlap handover, never a resting bot) stays
+  // inside so Aternos never sees an empty server and never auto-stops it.
+  // When real players are in: boss in -> all six; boss out -> sentinel only.
+  if (inQuietHours() || !SAFETY.gateOpen) return sentinelAllowed(name);
+  if (!SAFETY.bossOnline && !sentinelAllowed(name)) return false;
   return true;
 }
 function safetyBlockReason(name) {
-  if (inQuietHours()) return 'quiet hours 03:00-06:00 Dhaka';
-  if (!SAFETY.gateOpen) return 'no real player in server';
+    if (inQuietHours()) return 'quiet hours - keeper only (' + sentinelName() + ')';
+    if (!SAFETY.gateOpen) return 'no real player in server - keeper only (' + sentinelName() + ')';
   if (botResting(name)) return 'shift rotation rest';
   if (!SAFETY.bossOnline && name !== sentinelName()) return 'boss offline - sentinel only (' + sentinelName() + ')';
   return 'allowed';
@@ -2622,7 +2646,7 @@ if (!SAFETY_OFF) {
       });
     } catch (e) { SAFETY.pingBusy = false; }
   }, 25000);
-  log('SAFETY gate active: presence gate + sentinel + shift rotation + quiet hours 03:00-06:00 Dhaka + lag guard');
+  log('SAFETY gate active: KEEPER mode (server never sleeps) + presence boost + sentinel + shift rotation with overlap + lag guard');
 } else {
   log('SAFETY gate DISABLED by SAFETY_GATE=0 (controlled test session only)');
 }
